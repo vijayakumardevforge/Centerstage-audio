@@ -55,7 +55,12 @@ impl SettingsStore {
     fn load_or_default(path: &Path) -> AppSettings {
         if let Ok(text) = fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<AppSettings>(&text) {
-                return normalize_settings(parsed);
+                let needs_persist = !parsed.strict_isolation_v1;
+                let norm = normalize_settings(parsed);
+                if needs_persist {
+                    Self::write_path(path, &norm);
+                }
+                return norm;
             }
         }
         let def = AppSettings::default();
@@ -85,7 +90,7 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
         s.latency_mode = "balanced".to_string();
     }
     if s.center_algorithm.is_empty() {
-        s.center_algorithm = "stft_center".to_string();
+        s.center_algorithm = "fast_center".to_string();
     }
     if s.preferred_mode.is_empty() {
         s.preferred_mode = "live".to_string();
@@ -97,11 +102,20 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
     s.rear_right_gain_db = clamp(s.rear_right_gain_db, -24.0, 15.0);
     s.woofer_gain_db = clamp(s.woofer_gain_db, -24.0, 15.0);
     s.center_bleed_ext = clamp(s.center_bleed_ext, 0.0, 1.0);
-    s.external_delay_ms = clamp(s.external_delay_ms, 0.0, 450.0);
-    s.laptop_delay_ms = clamp(s.laptop_delay_ms, 0.0, 450.0);
-    s.rear_delay_ms = clamp(s.rear_delay_ms, 0.0, 450.0);
-    s.rear_right_delay_ms = clamp(s.rear_right_delay_ms, 0.0, 450.0);
-    s.woofer_delay_ms = clamp(s.woofer_delay_ms, 0.0, 450.0);
+    s.external_delay_ms = clamp(s.external_delay_ms, -250.0, 450.0);
+    s.laptop_delay_ms = clamp(s.laptop_delay_ms, -250.0, 450.0);
+    s.rear_delay_ms = clamp(s.rear_delay_ms, -250.0, 450.0);
+    s.rear_right_delay_ms = clamp(s.rear_right_delay_ms, -250.0, 450.0);
+    s.woofer_delay_ms = clamp(s.woofer_delay_ms, -250.0, 450.0);
+    s.calibrated_device_offsets_ms.retain(|k, v| {
+        if k.trim().is_empty() || !v.is_finite() {
+            return false;
+        }
+        *v = clamp(*v, 0.0, 450.0);
+        true
+    });
+    s.configured_speakers
+        .retain(|p| !p.device_name.trim().is_empty() || !p.device_id.trim().is_empty());
     s.woofer_crossover_hz = clamp(s.woofer_crossover_hz, 45.0, 250.0);
     s.rear_low_pass_hz = clamp(s.rear_low_pass_hz, 2000.0, 19000.0);
     s.rear_ambient_mix = clamp(s.rear_ambient_mix, 0.0, 1.0);
@@ -111,6 +125,24 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
     s.laptop_eq.presence_freq_hz = clamp(s.laptop_eq.presence_freq_hz, 600.0, 6000.0);
     s.laptop_eq.presence_gain_db = clamp(s.laptop_eq.presence_gain_db, -8.0, 12.0);
     s.laptop_eq.presence_q = clamp(s.laptop_eq.presence_q, 0.4, 4.0);
+
+    // Migrate legacy hidden ambient bleed & asymmetric default rear gains cleanly once
+    if !s.strict_isolation_v1 {
+        s.rear_ambient_mix = 0.0;
+        if (s.rear_gain_db - 4.0).abs() < 0.05 {
+            s.rear_gain_db = 0.0;
+        }
+        if (s.rear_right_gain_db - 4.5).abs() < 0.05 {
+            s.rear_right_gain_db = 0.0;
+        }
+        if (s.center_gain_db - 1.5).abs() < 0.05 {
+            s.center_gain_db = 1.0;
+        }
+        if (s.woofer_gain_db - 5.5).abs() < 0.05 {
+            s.woofer_gain_db = 2.0;
+        }
+        s.strict_isolation_v1 = true;
+    }
 
     // Ensure matrix rows aren't completely zeroed on malformed imports
     let m_sum = s.matrix.ext_left.fl + s.matrix.ext_right.fr + s.matrix.lap_left.fc;
@@ -130,5 +162,31 @@ fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
         hi
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_json_migrates_ambient_bleed_and_asym_rear_gains() {
+        let legacy_json = r#"{
+            "DeviceConfigured": true,
+            "RearAmbientMix": 0.22,
+            "RearGainDb": 4.0,
+            "RearRightGainDb": 4.5,
+            "CenterGainDb": 1.5,
+            "WooferGainDb": 5.5
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(!parsed.strict_isolation_v1);
+        let norm = normalize_settings(parsed);
+        assert!(norm.strict_isolation_v1);
+        assert_eq!(norm.rear_ambient_mix, 0.0);
+        assert_eq!(norm.rear_gain_db, 0.0);
+        assert_eq!(norm.rear_right_gain_db, 0.0);
+        assert_eq!(norm.center_gain_db, 1.0);
+        assert_eq!(norm.woofer_gain_db, 2.0);
     }
 }

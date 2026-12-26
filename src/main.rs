@@ -2,7 +2,9 @@
 
 mod app_ui;
 mod audio_router;
+mod brand_icon;
 mod core_audio;
+mod device_setup;
 mod dsp;
 mod media_decoder;
 mod models;
@@ -29,11 +31,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CW_USEDEFAULT, HICON, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    FindWindowW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_RESTORE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::app_ui::{CenterStageApp, FilePickerFn};
@@ -110,6 +112,7 @@ fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
+            .with_icon(brand_icon::egui_window_icon())
             .with_inner_size([1180.0, 710.0])
             .with_min_inner_size([940.0, 620.0]),
         ..Default::default()
@@ -171,8 +174,14 @@ fn find_base_dir() -> PathBuf {
 
 fn run_smoke_test(store: &SettingsStore, router: &Arc<AudioRouter>) {
     router.start();
-    thread::sleep(Duration::from_millis(750));
-    let t = router.get_telemetry();
+    let mut t = router.get_telemetry();
+    for _ in 0..25 {
+        if t.running || !t.error.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        t = router.get_telemetry();
+    }
     println!("SMOKE_SETTINGS={}", store.file_path_str());
     println!("SMOKE_RUNNING={}", t.running);
     println!("SMOKE_STATUS={}", t.status);
@@ -284,7 +293,7 @@ fn run_win32_tray_loop() {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON::default());
+        nid.hIcon = brand_icon::create_win32_tray_icon();
         let tip = to_wide("CenterStage Audio — Pure Rust Engine");
         let tip_len = tip.len().min(nid.szTip.len());
         nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);

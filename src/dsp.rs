@@ -168,6 +168,113 @@ impl SpeakerEqChain {
     }
 }
 
+/// Mono sub-sample fractional delay line with pop-free delay crossfade for multi-speaker sync.
+pub struct FractionalDelayLine {
+    buf: Vec<f32>,
+    mask: usize,
+    write_pos: usize,
+    cur_delay: f64,
+    from_delay: f64,
+    target_delay: f64,
+    xfade_pos: usize,
+    xfade_len: usize,
+}
+
+impl FractionalDelayLine {
+    pub fn new(min_cap: usize) -> Self {
+        let mut cap = 1usize;
+        while cap < min_cap {
+            cap <<= 1;
+        }
+        Self {
+            buf: vec![0.0; cap],
+            mask: cap - 1,
+            write_pos: 0,
+            cur_delay: 0.0,
+            from_delay: 0.0,
+            target_delay: 0.0,
+            xfade_pos: 0,
+            xfade_len: 480,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.write_pos = 0;
+        self.cur_delay = 0.0;
+        self.from_delay = 0.0;
+        self.target_delay = 0.0;
+        self.xfade_pos = 0;
+    }
+
+    #[inline]
+    fn read_tap(&self, delay_samples: f64) -> f32 {
+        let max_d = (self.mask - 4) as f64;
+        let d = delay_samples.clamp(0.0, max_d);
+        if d < 1e-4 {
+            return self.buf[self.write_pos];
+        }
+        let i1 = d.floor() as usize;
+        let frac = (d - (i1 as f64)) as f32;
+        if frac < 1e-4 {
+            return self.buf[self.write_pos.wrapping_sub(i1) & self.mask];
+        }
+        let i0 = i1.saturating_sub(1);
+        let y0 = self.buf[self.write_pos.wrapping_sub(i0) & self.mask];
+        let y1 = self.buf[self.write_pos.wrapping_sub(i1) & self.mask];
+        let y2 = self.buf[self.write_pos.wrapping_sub(i1 + 1) & self.mask];
+        let y3 = self.buf[self.write_pos.wrapping_sub(i1 + 2) & self.mask];
+        // 4-point Catmull-Rom / cubic Hermite fractional tap
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * frac + c2) * frac + c1) * frac + c0
+    }
+
+    #[inline]
+    pub fn process(&mut self, input: f32, delay_samples: f64) -> f32 {
+        let max_d = (self.mask - 4) as f64;
+        let desired = if delay_samples.is_finite() {
+            delay_samples.clamp(0.0, max_d)
+        } else {
+            0.0
+        };
+        let clean_in = if input.is_finite() { input } else { 0.0 };
+        self.buf[self.write_pos] = clean_in;
+
+        if (desired - self.target_delay).abs() > 0.05 {
+            if (desired - self.cur_delay).abs() < 0.05 {
+                self.cur_delay = desired;
+                self.target_delay = desired;
+                self.xfade_pos = 0;
+            } else {
+                self.from_delay = self.cur_delay;
+                self.target_delay = desired;
+                self.xfade_pos = self.xfade_len;
+            }
+        }
+
+        let out = if self.xfade_pos > 0 {
+            let t = 1.0 - (self.xfade_pos as f32) / (self.xfade_len as f32);
+            let old_s = self.read_tap(self.from_delay);
+            let new_s = self.read_tap(self.target_delay);
+            self.xfade_pos -= 1;
+            if self.xfade_pos == 0 {
+                self.cur_delay = self.target_delay;
+            } else {
+                self.cur_delay = self.from_delay + (self.target_delay - self.from_delay) * (t as f64);
+            }
+            old_s + (new_s - old_s) * t
+        } else {
+            self.read_tap(self.cur_delay)
+        };
+
+        self.write_pos = (self.write_pos + 1) & self.mask;
+        out
+    }
+}
+
 pub struct StereoDelayLine {
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
@@ -332,6 +439,13 @@ pub struct CenterExtractor {
     spectrum16: [f32; 16],
 
     gate_env: f32,
+    lp1_m_low: f32,
+    lp1_s_low: f32,
+    lp1_m_hi: f32,
+    lp1_s_hi: f32,
+    band_em: [f32; 3],
+    band_es: [f32; 3],
+    band_gate: [f32; 3],
     smooth_energy_l: f32,
     smooth_energy_r: f32,
     smooth_mid: f32,
@@ -369,6 +483,13 @@ impl Default for CenterExtractor {
             smooth_mask: [0.0; HALF_BINS],
             spectrum16: [0.0; 16],
             gate_env: 0.0,
+            lp1_m_low: 0.0,
+            lp1_s_low: 0.0,
+            lp1_m_hi: 0.0,
+            lp1_s_hi: 0.0,
+            band_em: [1e-6; 3],
+            band_es: [1e-6; 3],
+            band_gate: [0.0; 3],
             smooth_energy_l: 1e-6,
             smooth_energy_r: 1e-6,
             smooth_mid: 1e-6,
@@ -394,6 +515,13 @@ impl CenterExtractor {
         self.out_write_pos = 0;
         self.out_count = 0;
         self.gate_env = 0.0;
+        self.lp1_m_low = 0.0;
+        self.lp1_s_low = 0.0;
+        self.lp1_m_hi = 0.0;
+        self.lp1_s_hi = 0.0;
+        self.band_em = [1e-6; 3];
+        self.band_es = [1e-6; 3];
+        self.band_gate = [0.0; 3];
         self.smooth_energy_l = 1e-6;
         self.smooth_energy_r = 1e-6;
         self.smooth_mid = 1e-6;
@@ -458,6 +586,34 @@ impl CenterExtractor {
                 self.gate_env += (target_gate - self.gate_env) * coeff;
                 let out_s = mid * self.gate_env;
                 self.update_simple_spectrum(out_s);
+                out_s
+            }
+            "fast_center" => {
+                // Zero-lookahead (0.0 ms delay) 3-band complementary Mid/Side coherence separation
+                const A_LOW: f32 = 0.0309; // ~240 Hz 1-pole at 48 kHz
+                const A_HI: f32 = 0.424;   // ~4200 Hz 1-pole at 48 kHz
+                self.lp1_m_low += (mid - self.lp1_m_low) * A_LOW;
+                self.lp1_s_low += (side - self.lp1_s_low) * A_LOW;
+                let m_rest = mid - self.lp1_m_low;
+                let s_rest = side - self.lp1_s_low;
+                self.lp1_m_hi += (m_rest - self.lp1_m_hi) * A_HI;
+                self.lp1_s_hi += (s_rest - self.lp1_s_hi) * A_HI;
+
+                let m_bands = [self.lp1_m_low, self.lp1_m_hi, m_rest - self.lp1_m_hi];
+                let s_bands = [self.lp1_s_low, self.lp1_s_hi, s_rest - self.lp1_s_hi];
+                let mut out_s = 0.0_f32;
+                let mut band_out_env = [0.0_f32; 3];
+                for b in 0..3 {
+                    self.band_em[b] = self.band_em[b] * 0.994 + (m_bands[b] * m_bands[b]) * 0.006;
+                    self.band_es[b] = self.band_es[b] * 0.994 + (s_bands[b] * s_bands[b]) * 0.006;
+                    let tgt = Self::compute_coherence_gate(self.band_em[b], self.band_es[b], focus);
+                    let coeff = if tgt > self.band_gate[b] { 0.045 } else { 0.005 };
+                    self.band_gate[b] += (tgt - self.band_gate[b]) * coeff;
+                    let y = m_bands[b] * self.band_gate[b];
+                    band_out_env[b] = y.abs();
+                    out_s += y;
+                }
+                self.update_band_spectrum(&band_out_env);
                 out_s
             }
             _ => {
@@ -605,6 +761,21 @@ impl CenterExtractor {
             self.spectrum16[i] = self.spectrum16[i] * 0.992 + val * 0.008;
         }
     }
+
+    fn update_band_spectrum(&mut self, band_abs: &[f32; 3]) {
+        for i in 0..16 {
+            let src = if i < 4 {
+                band_abs[0] * (1.2 - (i as f32) * 0.1)
+            } else if i < 12 {
+                let dome = 1.0 - ((i as f32) - 7.5).abs() / 6.0;
+                band_abs[1] * (1.6 + dome * 0.8)
+            } else {
+                band_abs[2] * 1.4
+            };
+            let val = (src * 1.8).clamp(0.0, 1.0);
+            self.spectrum16[i] = self.spectrum16[i] * 0.990 + val * 0.010;
+        }
+    }
 }
 
 /// 4th-order low-pass crossover + <94 Hz 2nd-harmonic resonant bass punch exciter for 2- X1 cube
@@ -684,6 +855,88 @@ impl SubwooferCrossover {
         self.harm_hp.reset();
         self.harm_lp.reset();
         self.harm_env = 0.0;
+    }
+}
+
+/// Clean 2nd-order low-pass filter for blending LFE safely into Front speakers when no subwoofer is attached.
+pub struct LfeFrontFoldFilter {
+    lp: BiquadFilter,
+    last_sr: f64,
+}
+
+impl Default for LfeFrontFoldFilter {
+    fn default() -> Self {
+        Self {
+            lp: BiquadFilter::default(),
+            last_sr: 0.0,
+        }
+    }
+}
+
+impl LfeFrontFoldFilter {
+    pub fn configure(&mut self, sample_rate: f64) {
+        if (sample_rate - self.last_sr).abs() < 1.0 {
+            return;
+        }
+        self.last_sr = sample_rate;
+        self.lp.set_low_pass(sample_rate, 120.0, 0.7071);
+    }
+
+    #[inline]
+    pub fn process_mono(&mut self, x: f32) -> f32 {
+        self.lp.process(x)
+    }
+
+    pub fn reset(&mut self) {
+        self.lp.reset();
+    }
+}
+
+/// Click-free boundary gain ramp (~5 ms attack/release) for test cues and stream transitions.
+pub struct FadeRamp {
+    level: f32,
+    target: f32,
+    step: f32,
+}
+
+impl Default for FadeRamp {
+    fn default() -> Self {
+        Self {
+            level: 0.0,
+            target: 0.0,
+            step: 1.0 / 240.0,
+        }
+    }
+}
+
+impl FadeRamp {
+    pub fn configure(&mut self, sample_rate: f64, ramp_ms: f64) {
+        let samples = ((sample_rate * ramp_ms) / 1000.0).max(16.0);
+        self.step = (1.0 / samples) as f32;
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.target = if active { 1.0 } else { 0.0 };
+    }
+
+    pub fn snap(&mut self, v: f32) {
+        let c = v.clamp(0.0, 1.0);
+        self.level = c;
+        self.target = c;
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.level <= 1e-6 && self.target <= 1e-6
+    }
+
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        if self.level < self.target {
+            self.level = (self.level + self.step).min(self.target);
+        } else if self.level > self.target {
+            self.level = (self.level - self.step).max(self.target);
+        }
+        self.level
     }
 }
 
@@ -770,7 +1023,8 @@ impl CleanPeakLimiter {
 
     #[inline]
     pub fn process_with_ceil(&mut self, x: f32, ceil: f32) -> f32 {
-        let ax = x.abs();
+        let clean = if x.is_finite() { x } else { 0.0 };
+        let ax = clean.abs();
         let overshoot = ax * self.gain > (ceil + 0.06);
         if ax > self.peak_env {
             let env_atk = if overshoot { 0.50 } else { 0.12 };
@@ -785,7 +1039,7 @@ impl CleanPeakLimiter {
         let g_atk = if overshoot { 0.50 } else { 0.12 };
         let coeff = if target < self.gain { g_atk } else { 0.0005 };
         self.gain += (target - self.gain) * coeff;
-        x * self.gain
+        clean * self.gain
     }
 }
 
@@ -801,17 +1055,18 @@ pub fn db_to_linear(db: f64) -> f32 {
 /// C1-smooth transparent safety knee (0% harmonic distortion below 0.84, asymptotes to 0.98)
 #[inline]
 pub fn soft_limit(x: f32, enabled: bool) -> f32 {
+    let clean = if x.is_finite() { x } else { 0.0 };
     if !enabled {
-        return x.clamp(-1.0, 1.0);
+        return clean.clamp(-1.0, 1.0);
     }
-    let ax = x.abs();
+    let ax = clean.abs();
     const KNEE: f32 = 0.84;
     const HEADROOM: f32 = 0.14;
     if ax <= KNEE {
-        return x;
+        return clean;
     }
     let y = KNEE + HEADROOM * ((ax - KNEE) as f64 / HEADROOM as f64).tanh() as f32;
-    if x >= 0.0 { y } else { -y }
+    if clean >= 0.0 { y } else { -y }
 }
 
 #[inline]
@@ -939,5 +1194,45 @@ mod tests {
         let rms_440 = (sq_440 / 8000.0).sqrt();
         assert!(rms_70 > 0.30, "70 Hz bass too quiet: {rms_70}");
         assert!(rms_440 < 0.02, "440 Hz voice leaked to X1: {rms_440}");
+    }
+
+    #[test]
+    fn test_fast_center_zero_lookahead_and_fractional_delay() {
+        let mut ce = CenterExtractor::default();
+        // Pure centered sine arrives immediately without 511-sample lookahead zero tail
+        let mut first_50_peak = 0.0_f32;
+        for i in 0..4800 {
+            let s = (0.5 * (2.0 * PI * 800.0 * (i as f64) / 48000.0).sin()) as f32;
+            let o = ce.process_sample(s, s, "fast_center", 0.65);
+            if i < 50 {
+                first_50_peak = first_50_peak.max(o.abs());
+            }
+        }
+        assert!(
+            first_50_peak > 0.05,
+            "fast_center should emit audio immediately with zero lookahead, peak={first_50_peak}"
+        );
+
+        let mut dline = FractionalDelayLine::new(2048);
+        // Zero delay is bit-exact pass-through
+        for i in 0..20 {
+            let x = (i as f32) * 0.02;
+            assert!((dline.process(x, 0.0) - x).abs() < 1e-6);
+        }
+        // Delay change crossfades smoothly without spikes or NaNs
+        dline.clear();
+        let mut max_step = 0.0_f32;
+        let mut prev = 0.0_f32;
+        for i in 0..1000 {
+            let s = (0.4 * (2.0 * PI * 300.0 * (i as f64) / 48000.0).sin()) as f32;
+            let d = if i < 200 { 0.0 } else { 192.5 };
+            let y = dline.process(s, d);
+            assert!(y.is_finite());
+            if i > 200 {
+                max_step = max_step.max((y - prev).abs());
+            }
+            prev = y;
+        }
+        assert!(max_step < 0.15, "Fractional delay transition jump too large: {max_step}");
     }
 }

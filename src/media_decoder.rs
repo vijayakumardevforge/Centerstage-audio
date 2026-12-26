@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -25,21 +25,42 @@ pub struct MediaProbeResult {
     pub subtitle_tracks: Vec<MediaTrackInfo>,
 }
 
-static FFMPEG_PATHS: OnceLock<(String, String)> = OnceLock::new();
+static FFMPEG_PATHS: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-pub fn ffmpeg_path() -> &'static str {
-    &get_ffmpeg_paths().0
+pub fn ffmpeg_path() -> String {
+    get_ffmpeg_paths().0
 }
 
-pub fn ffprobe_path() -> &'static str {
-    &get_ffmpeg_paths().1
+pub fn ffprobe_path() -> String {
+    get_ffmpeg_paths().1
 }
 
-fn get_ffmpeg_paths() -> &'static (String, String) {
-    FFMPEG_PATHS.get_or_init(|| (find_exe("ffmpeg.exe"), find_exe("ffprobe.exe")))
+pub fn refresh_ffmpeg_paths() -> bool {
+    let paths = (find_exe("ffmpeg.exe"), find_exe("ffprobe.exe"));
+    let ok = !paths.0.is_empty();
+    *FFMPEG_PATHS.lock().unwrap() = Some(paths);
+    ok
+}
+
+fn get_ffmpeg_paths() -> (String, String) {
+    let mut guard = FFMPEG_PATHS.lock().unwrap();
+    if let Some(ref cached) = *guard {
+        return cached.clone();
+    }
+    let paths = (find_exe("ffmpeg.exe"), find_exe("ffprobe.exe"));
+    *guard = Some(paths.clone());
+    paths
 }
 
 fn find_exe(exe_name: &str) -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local_cand = dir.join(exe_name);
+            if local_cand.is_file() {
+                return local_cand.to_string_lossy().into_owned();
+            }
+        }
+    }
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in path_env.split(';') {
             let trimmed = dir.trim();
@@ -247,6 +268,9 @@ struct WavReader {
     data_offset: u64,
     _data_bytes: u64,
     src_channels: usize,
+    out_channels: usize,
+    /// Maps canonical `[FL, FR, FC, LFE, SL, SR, BL, BR]` output index -> WAV source channel index (or -1 = silence).
+    ch_map: [i8; 8],
     src_sr: u32,
     target_sr: u32,
     bits_per_sample: u16,
@@ -256,6 +280,89 @@ struct WavReader {
     raw_buf: Vec<u8>,
     frame_buf: Vec<f32>,
     eof: bool,
+}
+
+fn canonical_ffmpeg_layout(src_ch: i32) -> (i32, &'static str) {
+    if src_ch >= 8 {
+        (8, "7.1")
+    } else if src_ch >= 3 {
+        // Canonical 5.1(side) order [FL, FR, FC, LFE, SL, SR] preserves 3.0/4.0/4.1/5.0/5.1 discretely.
+        (6, "5.1(side)")
+    } else if src_ch == 1 {
+        (1, "mono")
+    } else {
+        (2, "stereo")
+    }
+}
+
+fn build_wav_channel_map(src_ch: usize, mask: u32) -> (usize, [i8; 8]) {
+    let mut map = [-1i8; 8];
+    if src_ch == 1 {
+        map[0] = 0;
+        return (1, map);
+    }
+    if src_ch == 2 {
+        map[0] = 0;
+        map[1] = 1;
+        return (2, map);
+    }
+
+    let eff_mask = if mask != 0 && (mask.count_ones() as usize) >= src_ch.min(8) {
+        mask
+    } else {
+        match src_ch {
+            3 => 0x0007, // FL|FR|FC
+            4 => 0x0033, // FL|FR|BL|BR (Quad)
+            5 => 0x0607, // FL|FR|FC|SL|SR (5.0 side)
+            6 => 0x060F, // FL|FR|FC|LFE|SL|SR (5.1 side)
+            _ => 0x063F, // FL|FR|FC|LFE|BL|BR|SL|SR (7.1)
+        }
+    };
+
+    // Bit positions in WAVEFORMATEXTENSIBLE dwChannelMask (LSB -> MSB) give source channel order.
+    let mut bit_order = [0u32; 32];
+    let mut pos = 0i8;
+    for bit in 0..18u32 {
+        if (eff_mask & (1u32 << bit)) != 0 {
+            if (pos as usize) < src_ch {
+                bit_order[bit as usize] = (pos as u32) + 1;
+            }
+            pos += 1;
+        }
+    }
+    let idx_of = |spk_bit: usize| -> i8 {
+        let v = bit_order[spk_bit];
+        if v > 0 { (v - 1) as i8 } else { -1 }
+    };
+
+    let fl = idx_of(0); // SPEAKER_FRONT_LEFT (0x1)
+    let fr = idx_of(1); // SPEAKER_FRONT_RIGHT (0x2)
+    let fc = idx_of(2); // SPEAKER_FRONT_CENTER (0x4)
+    let lfe = idx_of(3); // SPEAKER_LOW_FREQUENCY (0x8)
+    let bl = idx_of(4); // SPEAKER_BACK_LEFT (0x10)
+    let br = idx_of(5); // SPEAKER_BACK_RIGHT (0x20)
+    let sl = idx_of(9); // SPEAKER_SIDE_LEFT (0x200)
+    let sr = idx_of(10); // SPEAKER_SIDE_RIGHT (0x400)
+
+    if src_ch >= 8 {
+        map[0] = fl;
+        map[1] = fr;
+        map[2] = fc;
+        map[3] = lfe;
+        map[4] = bl;
+        map[5] = br;
+        map[6] = sl;
+        map[7] = sr;
+        (8, map)
+    } else {
+        map[0] = fl;
+        map[1] = fr;
+        map[2] = fc;
+        map[3] = lfe;
+        map[4] = if sl >= 0 { sl } else { bl };
+        map[5] = if sr >= 0 { sr } else { br };
+        (6, map)
+    }
 }
 
 impl WavReader {
@@ -271,6 +378,7 @@ impl WavReader {
         let mut ch = 2u16;
         let mut sr = 48000u32;
         let mut bps = 16u16;
+        let mut channel_mask = 0u32;
         let mut data_off = 0u64;
         let mut data_len = 0u64;
 
@@ -289,6 +397,7 @@ impl WavReader {
                     sr = u32::from_le_bytes([fbuf[4], fbuf[5], fbuf[6], fbuf[7]]);
                     bps = u16::from_le_bytes([fbuf[14], fbuf[15]]);
                     if fmt_tag == 0xFFFE && fbuf.len() >= 40 {
+                        channel_mask = u32::from_le_bytes([fbuf[20], fbuf[21], fbuf[22], fbuf[23]]);
                         fmt_tag = u16::from_le_bytes([fbuf[24], fbuf[25]]);
                     }
                 }
@@ -316,12 +425,15 @@ impl WavReader {
         }
         let src_frames_total = data_len / bytes_per_frame;
         let _ = f.seek(SeekFrom::Start(data_off));
+        let (out_channels, ch_map) = build_wav_channel_map(ch as usize, channel_mask);
 
         Ok(Self {
             file: f,
             data_offset: data_off,
             _data_bytes: data_len,
             src_channels: ch as usize,
+            out_channels,
+            ch_map,
             src_sr: sr,
             target_sr,
             bits_per_sample: bps,
@@ -343,14 +455,14 @@ impl WavReader {
 
     fn read_frames(&mut self, dest: &mut [f32], frames_requested: usize) -> usize {
         if self.eof {
-            dest[..frames_requested * self.src_channels].fill(0.0);
+            dest[..frames_requested * self.out_channels].fill(0.0);
             return 0;
         }
         let ratio = (self.src_sr as f64) / (self.target_sr as f64);
         let start_frame = self.src_cursor.floor() as u64;
         if start_frame >= self.src_frames_total {
             self.eof = true;
-            dest[..frames_requested * self.src_channels].fill(0.0);
+            dest[..frames_requested * self.out_channels].fill(0.0);
             return 0;
         }
         let needed_src = (((frames_requested as f64) * ratio).ceil() as u64 + 2)
@@ -372,7 +484,7 @@ impl WavReader {
         let got_src = got_bytes / bpf;
         if got_src == 0 {
             self.eof = true;
-            dest[..frames_requested * self.src_channels].fill(0.0);
+            dest[..frames_requested * self.out_channels].fill(0.0);
             return 0;
         }
         let flt_need = got_src * self.src_channels;
@@ -413,10 +525,16 @@ impl WavReader {
             let i0 = idx0 as usize;
             let i1 = (i0 + 1).min(got_src - 1);
             let frac = (rel - (idx0 as f64)) as f32;
-            for c in 0..self.src_channels {
-                let s0 = self.frame_buf[i0 * self.src_channels + c];
-                let s1 = self.frame_buf[i1 * self.src_channels + c];
-                dest[out_i * self.src_channels + c] = s0 + (s1 - s0) * frac;
+            for oc in 0..self.out_channels {
+                let sc = self.ch_map[oc];
+                dest[out_i * self.out_channels + oc] = if sc >= 0 {
+                    let su = sc as usize;
+                    let s0 = self.frame_buf[i0 * self.src_channels + su];
+                    let s1 = self.frame_buf[i1 * self.src_channels + su];
+                    s0 + (s1 - s0) * frac
+                } else {
+                    0.0
+                };
             }
             self.src_cursor += ratio;
             produced += 1;
@@ -426,7 +544,7 @@ impl WavReader {
             }
         }
         if produced < frames_requested {
-            dest[produced * self.src_channels..frames_requested * self.src_channels].fill(0.0);
+            dest[produced * self.out_channels..frames_requested * self.out_channels].fill(0.0);
         }
         produced
     }
@@ -485,7 +603,7 @@ impl MediaDecoder {
 
         if is_wav && (!has_ffmpeg || (!probe.has_video && probe.audio_tracks.len() <= 1)) {
             if let Ok(wav) = WavReader::open(path, target_sr as u32) {
-                let ch = wav.src_channels as i32;
+                let ch = wav.out_channels as i32;
                 let dur = (wav.src_frames_total as f64) / (wav.src_sr.max(1) as f64);
                 return Ok(Self {
                     backend: DecoderBackend::Wav(wav),
@@ -525,15 +643,7 @@ impl MediaDecoder {
             src_ch = tr.channels;
             src_codec = tr.codec.clone();
         }
-        let (out_ch, layout_arg) = if src_ch >= 8 {
-            (8, "7.1")
-        } else if src_ch >= 6 {
-            (6, "5.1(side)")
-        } else if src_ch == 1 {
-            (1, "mono")
-        } else {
-            (2, "stereo")
-        };
+        let (out_ch, layout_arg) = canonical_ffmpeg_layout(src_ch);
 
         let af = format!("aresample={target_sr},aformat=sample_fmts=flt:channel_layouts={layout_arg}");
         let (child, stdout) = spawn_ffmpeg_pcm(path, track_idx, start_sec, &af)?;
@@ -586,15 +696,7 @@ impl MediaDecoder {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                let layout_arg = if self.channels >= 8 {
-                    "7.1"
-                } else if self.channels >= 6 {
-                    "5.1(side)"
-                } else if self.channels == 1 {
-                    "mono"
-                } else {
-                    "stereo"
-                };
+                let (_c, layout_arg) = canonical_ffmpeg_layout(self.channels);
                 let af = format!(
                     "aresample={},aformat=sample_fmts=flt:channel_layouts={layout_arg}",
                     self.target_sr
@@ -612,10 +714,11 @@ impl MediaDecoder {
     }
 
     pub fn read_frames(&mut self, dest: &mut [f32], frames_requested: usize) -> usize {
+        let ch = self.channels.max(1) as usize;
         if self.end_of_stream {
+            dest[..frames_requested * ch].fill(0.0);
             return 0;
         }
-        let ch = self.channels.max(1) as usize;
         match &mut self.backend {
             DecoderBackend::Wav(wav) => {
                 let got = wav.read_frames(dest, frames_requested);
@@ -628,6 +731,7 @@ impl MediaDecoder {
             DecoderBackend::Ffmpeg { stdout, byte_buf, .. } => {
                 let Some(out) = stdout.as_mut() else {
                     self.end_of_stream = true;
+                    dest[..frames_requested * ch].fill(0.0);
                     return 0;
                 };
                 let bpf = ch * 4;
