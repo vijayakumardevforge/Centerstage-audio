@@ -54,8 +54,13 @@ impl SettingsStore {
 
     fn load_or_default(path: &Path) -> AppSettings {
         if let Ok(text) = fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&text) {
-                let needs_persist = !parsed.strict_isolation_v1;
+            if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&text) {
+                let mut needs_persist = !parsed.strict_isolation_v1;
+                if !parsed.multi_bt_default_v2 {
+                    parsed.allow_multi_bt = true;
+                    parsed.multi_bt_default_v2 = true;
+                    needs_persist = true;
+                }
                 let norm = normalize_settings(parsed);
                 if needs_persist {
                     Self::write_path(path, &norm);
@@ -96,11 +101,20 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
         s.preferred_mode = "live".to_string();
     }
     s.center_focus = clamp(s.center_focus, 0.0, 1.0);
+    s.master_volume = clamp(s.master_volume, 0.0, 1.25);
     s.center_gain_db = clamp(s.center_gain_db, -24.0, 15.0);
     s.external_gain_db = clamp(s.external_gain_db, -24.0, 12.0);
+    s.front_right_gain_db = clamp(s.front_right_gain_db, -24.0, 12.0);
     s.rear_gain_db = clamp(s.rear_gain_db, -24.0, 15.0);
     s.rear_right_gain_db = clamp(s.rear_right_gain_db, -24.0, 15.0);
     s.woofer_gain_db = clamp(s.woofer_gain_db, -24.0, 15.0);
+    s.device_gains_db.retain(|k, v| {
+        if k.trim().is_empty() || !v.is_finite() {
+            return false;
+        }
+        *v = clamp(*v, -24.0, 15.0);
+        true
+    });
     s.center_bleed_ext = clamp(s.center_bleed_ext, 0.0, 1.0);
     s.external_delay_ms = clamp(s.external_delay_ms, -250.0, 450.0);
     s.laptop_delay_ms = clamp(s.laptop_delay_ms, -250.0, 450.0);

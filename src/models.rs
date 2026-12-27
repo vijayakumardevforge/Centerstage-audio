@@ -27,6 +27,13 @@ impl SpeakerRole {
         SpeakerRole::MirrorAll,
     ];
 
+    pub const LAPTOP_OPTIONS: [SpeakerRole; 4] = [
+        SpeakerRole::Center,
+        SpeakerRole::FrontLR,
+        SpeakerRole::FrontLeft,
+        SpeakerRole::FrontRight,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             SpeakerRole::FrontLR => "Front L/R",
@@ -177,6 +184,20 @@ pub struct AppSettings {
     pub selected_bluetooth_device: String,
     pub configured_speakers: Vec<ConfiguredSpeakerPick>,
     pub rear_mono_blend_single: bool,
+    #[serde(default = "default_true")]
+    pub allow_multi_bt: bool,
+    #[serde(default = "default_false")]
+    pub multi_bt_default_v2: bool,
+    #[serde(default = "default_true")]
+    pub enable_laptop_speaker: bool,
+    #[serde(default = "default_laptop_role")]
+    pub laptop_speaker_role: SpeakerRole,
+    #[serde(default)]
+    pub laptop_role_unlocked: bool,
+    #[serde(default = "default_one_f64")]
+    pub master_volume: f64,
+    #[serde(default)]
+    pub device_gains_db: BTreeMap<String, f64>,
 
     pub preferred_mode: String,
 
@@ -201,11 +222,15 @@ pub struct AppSettings {
     pub woofer_crossover_hz: f64,
     pub rear_low_pass_hz: f64,
     pub rear_ambient_mix: f64,
+    #[serde(default = "default_true")]
+    pub live_stereo_surround: bool,
 
     pub center_algorithm: String,
     pub center_focus: f64,
     pub center_gain_db: f64,
     pub external_gain_db: f64,
+    #[serde(default)]
+    pub front_right_gain_db: f64,
     pub center_bleed_ext: f64,
     #[serde(rename = "SwapExternalLR")]
     pub swap_external_lr: bool,
@@ -215,6 +240,8 @@ pub struct AppSettings {
     pub soft_limiter: bool,
 
     pub mute_external: bool,
+    #[serde(default)]
+    pub mute_front_right: bool,
     pub mute_laptop: bool,
 
     pub external_delay_ms: f64,
@@ -233,6 +260,18 @@ fn default_false() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_laptop_role() -> SpeakerRole {
+    SpeakerRole::Center
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -245,6 +284,13 @@ impl Default for AppSettings {
             selected_bluetooth_device: String::new(),
             configured_speakers: Vec::new(),
             rear_mono_blend_single: true,
+            allow_multi_bt: true,
+            multi_bt_default_v2: true,
+            enable_laptop_speaker: true,
+            laptop_speaker_role: SpeakerRole::Center,
+            laptop_role_unlocked: false,
+            master_volume: 1.0,
+            device_gains_db: BTreeMap::new(),
             preferred_mode: "live".to_string(),
             capture_device_id: String::new(),
             external_device_id: String::new(),
@@ -266,16 +312,19 @@ impl Default for AppSettings {
             woofer_crossover_hz: 175.0,
             rear_low_pass_hz: 12000.0,
             rear_ambient_mix: 0.0,
+            live_stereo_surround: true,
             center_algorithm: "fast_center".to_string(),
             center_focus: 0.65,
             center_gain_db: 1.0,
             external_gain_db: 0.0,
+            front_right_gain_db: 0.0,
             center_bleed_ext: 0.0,
             swap_external_lr: false,
             swap_laptop_lr: false,
             invert_center_phase: false,
             soft_limiter: true,
             mute_external: false,
+            mute_front_right: false,
             mute_laptop: false,
             external_delay_ms: 0.0,
             laptop_delay_ms: 0.0,
@@ -474,6 +523,8 @@ pub struct EngineTelemetry {
     pub signal_detected: bool,
     pub any_bt_active: bool,
     pub bt_bypass_active: bool,
+    pub bt_software_delay_ms: f64,
+    pub bt_hardware_floor_ms: f64,
     pub min_floor_delay_ms: f64,
     pub active_align_delay_ms: f64,
     pub calibrated_rear: bool,
@@ -527,6 +578,7 @@ pub struct EngineTelemetry {
     pub tester: TesterState,
     pub auto_sync: AutoSyncStatus,
     pub active_speakers: Vec<ActiveSpeakerStatus>,
+    pub adapter_blocked_bt_ids: Vec<String>,
 }
 
 impl Default for EngineTelemetry {
@@ -545,6 +597,8 @@ impl Default for EngineTelemetry {
             signal_detected: false,
             any_bt_active: false,
             bt_bypass_active: true,
+            bt_software_delay_ms: 0.0,
+            bt_hardware_floor_ms: 0.0,
             min_floor_delay_ms: 0.0,
             active_align_delay_ms: 0.0,
             calibrated_rear: false,
@@ -594,6 +648,7 @@ impl Default for EngineTelemetry {
             tester: TesterState::default(),
             auto_sync: AutoSyncStatus::default(),
             active_speakers: Vec::new(),
+            adapter_blocked_bt_ids: Vec::new(),
         }
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::mem::size_of;
 use std::sync::mpsc::{self, Receiver};
@@ -5,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, ComboBox, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Pos2,
+    self, Align, Color32, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Pos2,
     Rect, RichText, Rounding, ScrollArea, Sense, Shadow, Shape, Stroke, Ui, Vec2,
 };
 use windows::core::PCWSTR;
@@ -24,8 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app_ui::{
-    dark_combo_scope, dark_select_item, dark_tooltip, ACCENT_AMBER, ACCENT_CYAN, BG_APP,
-    BG_CONTROL, BG_WELL, BORDER_LINE, STATUS_RED, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
+    dark_tooltip, ACCENT_AMBER, ACCENT_CYAN, BG_APP, BG_CARD,
+    BG_CARD_LOW, BG_CONTROL, BG_HOVER, BG_WELL, BORDER_LINE, ON_PRIMARY, STATUS_RED,
+    STATUS_SUCCESS, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::audio_router::estimate_picks_alignment;
 use crate::core_audio::{
@@ -35,12 +37,12 @@ use crate::core_audio::{
 };
 use crate::models::{AppSettings, AudioDeviceInfo, ConfiguredSpeakerPick, SpeakerRole};
 
-const CARD_BG_LAYERED: Color32 = Color32::from_rgb(22, 26, 33); // #161A21
-const CARD_BORDER_CRISP: Color32 = Color32::from_rgb(42, 50, 64);
-const ROW_BG_IDLE: Color32 = Color32::from_rgb(18, 22, 29);
-const ROW_BG_HOVER: Color32 = Color32::from_rgb(25, 31, 41);
-const ROW_BG_SELECTED: Color32 = Color32::from_rgb(18, 36, 46);
-const TEAL_SUBTLE: Color32 = Color32::from_rgb(20, 184, 166);
+const CARD_BG_LAYERED: Color32 = BG_CARD;
+const CARD_BORDER_CRISP: Color32 = BORDER_LINE;
+const ROW_BG_IDLE: Color32 = BG_CARD_LOW;
+const ROW_BG_HOVER: Color32 = BG_HOVER;
+const ROW_BG_SELECTED: Color32 = Color32::from_rgb(28, 42, 56);
+const TEAL_SUBTLE: Color32 = STATUS_SUCCESS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScanStatus {
@@ -87,6 +89,12 @@ pub struct LaptopDetails {
 }
 
 #[derive(Clone, Debug)]
+pub struct BuiltinLaptopSpeaker {
+    pub device_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct WiredOutputDevice {
     pub id: String,
     pub name: String,
@@ -102,6 +110,7 @@ pub struct BluetoothDeviceEntry {
     pub name: String,
     pub endpoint_id: Option<String>,
     pub connected: bool,
+    #[allow(dead_code)]
     pub paired: bool,
     pub source: String,
     pub mac_address: String,
@@ -128,12 +137,22 @@ struct BtEnableOutcome {
     scan: BtScanOutcome,
 }
 
+struct BgDeviceRefresh {
+    active_devices: Vec<AudioDeviceInfo>,
+    full_devices: Vec<AudioDeviceInfo>,
+    bt_scan: Option<BtScanOutcome>,
+    feedback: Option<(String, bool)>,
+}
+
 pub enum SetupAction {
     None,
     PlayDeviceTone(String, SpeakerRole),
     StopTone,
     SaveAndContinue,
+    SaveAndGoToTestSync,
     CancelReconfigure,
+    #[allow(dead_code)]
+    OpenAdvancedSettings,
 }
 
 pub fn suggest_default_role(
@@ -172,6 +191,7 @@ pub fn suggest_default_role(
         .unwrap_or(SpeakerRole::MirrorAll)
 }
 
+#[allow(dead_code)]
 pub fn detect_role_conflicts<'a>(
     picks: impl Iterator<Item = &'a ConfiguredSpeakerPick>,
 ) -> Vec<(SpeakerRole, usize)> {
@@ -193,18 +213,22 @@ pub struct DeviceSetupState {
     pub visible: bool,
     pub allow_cancel: bool,
     pub reduced_motion: bool,
-    pub show_live_feed: bool,
     pub show_review_card: bool,
 
     // Card 1: System Platform
     pub laptop: LaptopDetails,
     pub laptop_status: ScanStatus,
 
-    // Card 2: Wired Audio Outputs
+    // Card 2: Built-in & Wired Audio Outputs
     pub wired_status: ScanStatus,
     pub wired_message: String,
     pub wired_devices: Vec<WiredOutputDevice>,
     pub disconnected_saved_wired_names: Vec<String>,
+    pub builtin_laptop: Option<BuiltinLaptopSpeaker>,
+    pub laptop_speaker_enabled: bool,
+    pub laptop_speaker_role: SpeakerRole,
+    pub laptop_speaker_muted: bool,
+    pub laptop_speaker_gain_db: f64,
 
     // Card 3: Bluetooth Devices
     pub bt_status: ScanStatus,
@@ -217,9 +241,14 @@ pub struct DeviceSetupState {
     pub expanded_bt_diag: Vec<String>,
     bt_scan_rx: Option<Receiver<BtScanOutcome>>,
     bt_enable_rx: Option<Receiver<BtEnableOutcome>>,
+    bg_refresh_rx: Option<Receiver<BgDeviceRefresh>>,
+    pending_dev_event: bool,
+    last_dev_event_at: Option<Instant>,
+    cached_settings_snap: AppSettings,
 
-    // Unified Multi-Select Picks + Solo Test
+    // Unified Multi-Select Picks + Per-Device Saved Volume + Solo Test
     pub selected_picks: Vec<ConfiguredSpeakerPick>,
+    pub device_gains_db: BTreeMap<String, f64>,
     pub cached_audio_devices: Vec<AudioDeviceInfo>,
     pub testing_device_id: String,
     pub testing_until: Option<Instant>,
@@ -241,7 +270,6 @@ impl DeviceSetupState {
             visible: false,
             allow_cancel: settings.device_configured,
             reduced_motion,
-            show_live_feed: false,
             show_review_card: false,
             laptop: LaptopDetails::default(),
             laptop_status: ScanStatus::ReadyToScan,
@@ -249,6 +277,11 @@ impl DeviceSetupState {
             wired_message: String::new(),
             wired_devices: Vec::new(),
             disconnected_saved_wired_names: Vec::new(),
+            builtin_laptop: detect_builtin_laptop_speaker(initial_devices),
+            laptop_speaker_enabled: settings.enable_laptop_speaker,
+            laptop_speaker_role: settings.laptop_speaker_role,
+            laptop_speaker_muted: settings.mute_laptop,
+            laptop_speaker_gain_db: settings.center_gain_db,
             bt_status: ScanStatus::ReadyToScan,
             bt_message: "Click \"Scan Bluetooth Device\" to check paired and nearby Bluetooth speakers.".to_string(),
             bt_devices: Vec::new(),
@@ -259,7 +292,12 @@ impl DeviceSetupState {
             expanded_bt_diag: Vec::new(),
             bt_scan_rx: None,
             bt_enable_rx: None,
+            bg_refresh_rx: None,
+            pending_dev_event: false,
+            last_dev_event_at: None,
+            cached_settings_snap: settings.clone(),
             selected_picks: Vec::new(),
+            device_gains_db: settings.device_gains_db.clone(),
             cached_audio_devices: initial_devices.to_vec(),
             testing_device_id: String::new(),
             testing_until: None,
@@ -287,14 +325,30 @@ impl DeviceSetupState {
         self.opened_at = Instant::now();
         self.testing_device_id.clear();
         self.testing_until = None;
+        self.cached_settings_snap = settings.clone();
         self.seed_picks_from_settings(settings, devices);
-        let full_devs = merge_with_all_render_endpoints(devices);
-        self.rescan_all(&full_devs, settings);
-        self.refresh_bt_radio_fast(&full_devs, settings);
+        // Instant UI open from cached device snapshot; heavy WASAPI + Bluetooth radio scan runs off UI thread
+        self.rescan_all(devices, settings);
+        self.start_background_refresh(true, None);
     }
 
     fn seed_picks_from_settings(&mut self, settings: &AppSettings, devices: &[AudioDeviceInfo]) {
         self.selected_picks.clear();
+        self.cached_settings_snap = settings.clone();
+        self.device_gains_db = settings.device_gains_db.clone();
+        self.laptop_speaker_enabled = settings.enable_laptop_speaker;
+        self.laptop_speaker_role = if settings.laptop_role_unlocked {
+            settings.laptop_speaker_role
+        } else {
+            SpeakerRole::Center
+        };
+        self.laptop_speaker_muted = settings.mute_laptop;
+        self.builtin_laptop = detect_builtin_laptop_speaker(devices);
+        self.laptop_speaker_gain_db = self
+            .builtin_laptop
+            .as_ref()
+            .and_then(|l| self.lookup_device_gain_db(&l.device_id))
+            .unwrap_or(settings.center_gain_db);
         if !settings.configured_speakers.is_empty() {
             for pick in &settings.configured_speakers {
                 let mut cloned = pick.clone();
@@ -378,13 +432,14 @@ impl DeviceSetupState {
     }
 
     pub fn rescan_all(&mut self, devices: &[AudioDeviceInfo], settings: &AppSettings) {
+        self.cached_settings_snap = settings.clone();
         self.scan_laptop();
         self.refresh_wired_and_bt_audio_with_saved(devices, settings);
     }
 
-    pub fn trigger_full_rescan(&mut self, devices: &[AudioDeviceInfo], settings: &AppSettings) {
+    pub fn trigger_full_rescan(&mut self, _devices: &[AudioDeviceInfo], settings: &AppSettings) {
         let now = Instant::now();
-        self.show_live_feed = true;
+        self.cached_settings_snap = settings.clone();
         self.show_review_card = false;
         self.bt_action_feedback = None;
         if !self.reduced_motion {
@@ -392,48 +447,74 @@ impl DeviceSetupState {
             self.wired_scan_until = Some(now + Duration::from_millis(520));
         }
         self.scan_laptop();
-        let full_devs = merge_with_all_render_endpoints(devices);
-        self.refresh_wired_and_bt_audio_with_saved(&full_devs, settings);
-        self.refresh_bt_radio_fast(&full_devs, settings);
-        if self.reduced_motion {
-            self.trigger_completion_glows();
-        }
+        self.start_background_refresh(true, None);
     }
 
-    pub fn trigger_wired_verify(&mut self, devices: &[AudioDeviceInfo], settings: &AppSettings) {
+    pub fn trigger_wired_verify(&mut self, _devices: &[AudioDeviceInfo], settings: &AppSettings) {
         let now = Instant::now();
-        self.show_live_feed = true;
+        self.cached_settings_snap = settings.clone();
         if !self.reduced_motion {
             self.wired_scan_until = Some(now + Duration::from_millis(480));
         }
-        let full_devs = merge_with_all_render_endpoints(devices);
-        self.refresh_wired_and_bt_audio_with_saved(&full_devs, settings);
-        if self.reduced_motion && self.wired_status == ScanStatus::Detected {
-            self.wired_glow_until = Some(now + Duration::from_millis(650));
-        }
+        self.start_background_refresh(false, None);
     }
 
     pub fn recheck_bt_endpoints(&mut self, settings: &AppSettings) {
-        let (active_devs, _) = list_all_devices();
-        let full_devs = merge_with_all_render_endpoints(&active_devs);
-        self.refresh_wired_and_bt_audio_with_saved(&full_devs, settings);
-        self.refresh_bt_radio_fast(&full_devs, settings);
-        let ready = self.bt_devices.iter().filter(|b| b.endpoint_id.is_some()).count();
-        self.bt_action_feedback = Some((
-            if ready > 0 {
-                format!("Rechecked WASAPI endpoints — {ready} Bluetooth audio output(s) ready.")
+        self.cached_settings_snap = settings.clone();
+        self.start_background_refresh(true, Some("Rechecking WASAPI Bluetooth audio endpoints...".to_string()));
+    }
+
+    pub fn on_os_device_change(&mut self, settings: &AppSettings) {
+        self.cached_settings_snap = settings.clone();
+        self.pending_dev_event = true;
+        self.last_dev_event_at = Some(Instant::now());
+    }
+
+    pub fn start_background_refresh(&mut self, scan_bt_radio: bool, pending_msg: Option<String>) {
+        if self.bg_refresh_rx.is_some() {
+            return;
+        }
+        if let Some(msg) = pending_msg {
+            self.bt_action_feedback = Some((msg, false));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.bg_refresh_rx = Some(rx);
+        thread::spawn(move || {
+            let _com = ComGuard::enter();
+            let (active_devices, _) = list_all_devices();
+            let full_devices = merge_with_all_render_endpoints(&active_devices);
+            let bt_scan = if scan_bt_radio {
+                Some(scan_windows_bt_radios_with_endpoints(&full_devices, false))
             } else {
-                "Rechecked WASAPI endpoints — no active Bluetooth A2DP/HFP stream found yet.".to_string()
-            },
-            ready == 0,
-        ));
+                None
+            };
+            let feedback = bt_scan.as_ref().map(|sc| {
+                let ready = sc.devices.iter().filter(|b| b.endpoint_id.is_some()).count();
+                if ready > 0 {
+                    (
+                        format!("Found {ready} Bluetooth audio output(s) ready."),
+                        false,
+                    )
+                } else {
+                    (
+                        "Checked WASAPI endpoints — no active Bluetooth A2DP/HFP stream found yet.".to_string(),
+                        true,
+                    )
+                }
+            });
+            let _ = tx.send(BgDeviceRefresh {
+                active_devices,
+                full_devices,
+                bt_scan,
+                feedback,
+            });
+        });
     }
 
     pub fn start_enable_bt_audio(&mut self, dev: &BluetoothDeviceEntry) {
         if self.bt_enable_rx.is_some() {
             return;
         }
-        self.show_live_feed = true;
         self.bt_enabling_name = dev.name.clone();
         self.bt_action_feedback = Some((
             format!("Requesting Bluetooth audio stream activation for \"{}\"...", dev.name),
@@ -483,37 +564,11 @@ impl DeviceSetupState {
         });
     }
 
-    fn refresh_bt_radio_fast(&mut self, all_devs: &[AudioDeviceInfo], settings: &AppSettings) {
-        if self.bt_scan_rx.is_some() {
-            return;
-        }
-        let outcome = scan_windows_bt_radios_with_endpoints(all_devs, false);
-        self.bt_radio_count = outcome.radio_count.max(1);
-        if !outcome.devices.is_empty() {
-            self.bt_status = outcome.status;
-            self.bt_message = outcome.message;
-            self.bt_devices = outcome.devices;
-        }
-        self.sync_picks_and_disconnected(settings);
-    }
-
-    fn trigger_completion_glows(&mut self) {
-        let now = Instant::now();
-        if self.laptop_status == ScanStatus::Detected {
-            self.laptop_glow_until = Some(now + Duration::from_millis(650));
-        }
-        if self.wired_status == ScanStatus::Detected {
-            self.wired_glow_until = Some(now + Duration::from_millis(650));
-        }
-        if self.bt_status == ScanStatus::Detected {
-            self.bt_glow_until = Some(now + Duration::from_millis(650));
-        }
-    }
-
     pub fn is_animating(&self) -> bool {
         if self.reduced_motion {
             return self.bt_scan_rx.is_some()
                 || self.bt_enable_rx.is_some()
+                || self.bg_refresh_rx.is_some()
                 || !self.testing_device_id.is_empty();
         }
         let now = Instant::now();
@@ -521,6 +576,7 @@ impl DeviceSetupState {
             || !self.testing_device_id.is_empty()
             || self.bt_scan_rx.is_some()
             || self.bt_enable_rx.is_some()
+            || self.bg_refresh_rx.is_some()
             || self.laptop_scan_until.map_or(false, |d| now < d)
             || self.wired_scan_until.map_or(false, |d| now < d)
             || self.laptop_glow_until.map_or(false, |d| now < d)
@@ -544,6 +600,9 @@ impl DeviceSetupState {
     fn find_bt_pick_idx(&self, bt: &BluetoothDeviceEntry) -> Option<usize> {
         self.selected_picks.iter().position(|p| {
             p.is_bluetooth
+                && (!(!p.bt_mac.is_empty()
+                    && !bt.mac_address.is_empty()
+                    && !p.bt_mac.eq_ignore_ascii_case(&bt.mac_address)))
                 && ((!p.bt_mac.is_empty()
                     && !bt.mac_address.is_empty()
                     && p.bt_mac.eq_ignore_ascii_case(&bt.mac_address))
@@ -556,11 +615,16 @@ impl DeviceSetupState {
     }
 
     fn used_active_roles(&self) -> Vec<SpeakerRole> {
-        self.selected_picks
+        let mut roles: Vec<SpeakerRole> = self
+            .selected_picks
             .iter()
             .filter(|p| !p.device_id.is_empty())
             .map(|p| p.role)
-            .collect()
+            .collect();
+        if self.laptop_speaker_enabled && self.builtin_laptop.is_some() {
+            roles.push(self.laptop_speaker_role);
+        }
+        roles
     }
 
     pub fn wired_selected_count(&self) -> usize {
@@ -571,27 +635,17 @@ impl DeviceSetupState {
         self.selected_picks.iter().filter(|p| p.is_bluetooth).count()
     }
 
-    pub fn audio_ready_selected_count(&self) -> usize {
-        self.selected_picks
-            .iter()
-            .filter(|p| self.is_pick_audio_ready(p))
-            .count()
-    }
-
-    fn is_pick_audio_ready(&self, p: &ConfiguredSpeakerPick) -> bool {
-        if !p.is_bluetooth {
-            self.wired_devices
-                .iter()
-                .any(|w| w.id.eq_ignore_ascii_case(&p.device_id))
-        } else {
-            self.bt_devices.iter().any(|b| {
-                b.endpoint_id.is_some()
-                    && (names_match(&b.name, &p.device_name)
-                        || b.endpoint_id
-                            .as_ref()
-                            .map_or(false, |ep| ep.eq_ignore_ascii_case(&p.device_id)))
+    pub fn ready_speaker_count(&self, blocked_bt_ids: &[String]) -> usize {
+        self.build_configured_picks()
+            .into_iter()
+            .filter(|p| {
+                !p.device_id.is_empty()
+                    && !blocked_bt_ids
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&p.device_id))
             })
-        }
+            .count()
+            + usize::from(self.laptop_speaker_enabled && self.builtin_laptop.is_some())
     }
 
     pub fn toggle_wired_device(&mut self, dev: &WiredOutputDevice) -> Option<SetupAction> {
@@ -619,7 +673,56 @@ impl DeviceSetupState {
         None
     }
 
+    pub fn lookup_device_gain_db(&self, dev_id: &str) -> Option<f64> {
+        if dev_id.is_empty() {
+            return None;
+        }
+        self.device_gains_db
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(dev_id))
+            .map(|(_, &v)| v.clamp(-24.0, 15.0))
+    }
+
+    pub fn set_device_gain_db(&mut self, dev_id: &str, gain_db: f64) {
+        if dev_id.trim().is_empty() {
+            return;
+        }
+        let clamped = gain_db.clamp(-24.0, 15.0);
+        if let Some(existing_key) = self
+            .device_gains_db
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(dev_id))
+            .cloned()
+        {
+            self.device_gains_db.insert(existing_key, clamped);
+        } else {
+            self.device_gains_db.insert(dev_id.to_ascii_lowercase(), clamped);
+        }
+    }
+
+    pub fn default_gain_for_role(&self, settings: &AppSettings, dev_id: &str, role: SpeakerRole) -> f64 {
+        if let Some(saved) = self.lookup_device_gain_db(dev_id) {
+            return saved;
+        }
+        match role {
+            SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::MirrorAll => settings.external_gain_db,
+            SpeakerRole::FrontRight => settings.front_right_gain_db,
+            SpeakerRole::Center => settings.center_gain_db,
+            SpeakerRole::RearLeft => settings.rear_gain_db,
+            SpeakerRole::RearRight => settings.rear_right_gain_db,
+            SpeakerRole::Subwoofer => settings.woofer_gain_db,
+        }
+    }
+
     pub fn toggle_bt_device(&mut self, entry: &BluetoothDeviceEntry) -> Option<SetupAction> {
+        self.toggle_bt_device_with_limit(entry, true)
+    }
+
+    pub fn toggle_bt_device_with_limit(
+        &mut self,
+        entry: &BluetoothDeviceEntry,
+        allow_multi_bt: bool,
+    ) -> Option<SetupAction> {
         self.seeded_initial = true;
         if let Some(idx) = self.find_bt_pick_idx(entry) {
             let removed = self.selected_picks.remove(idx);
@@ -632,6 +735,24 @@ impl DeviceSetupState {
                 return Some(SetupAction::StopTone);
             }
         } else {
+            let mut stop_action = None;
+            if !allow_multi_bt {
+                let mut stop_test = false;
+                if !self.testing_device_id.is_empty()
+                    && self
+                        .selected_picks
+                        .iter()
+                        .any(|p| p.is_bluetooth && p.device_id.eq_ignore_ascii_case(&self.testing_device_id))
+                {
+                    stop_test = true;
+                }
+                self.selected_picks.retain(|p| !p.is_bluetooth);
+                if stop_test {
+                    self.testing_device_id.clear();
+                    self.testing_until = None;
+                    stop_action = Some(SetupAction::StopTone);
+                }
+            }
             let used = self.used_active_roles();
             let role = suggest_default_role(true, &entry.name, &used);
             self.selected_picks.push(ConfiguredSpeakerPick {
@@ -641,6 +762,7 @@ impl DeviceSetupState {
                 bt_mac: entry.mac_address.clone(),
                 role,
             });
+            return stop_action;
         }
         None
     }
@@ -682,42 +804,60 @@ impl DeviceSetupState {
     pub fn build_configured_picks(&self) -> Vec<ConfiguredSpeakerPick> {
         self.selected_picks
             .iter()
-            .map(|p| {
+            .filter_map(|p| {
                 let mut copy = p.clone();
                 if copy.is_bluetooth {
-                    if let Some(bt) = self.bt_devices.iter().find(|b| {
+                    let bt = self.bt_devices.iter().find(|b| {
+                        let mac_conflict = !copy.bt_mac.is_empty()
+                            && !b.mac_address.is_empty()
+                            && !copy.bt_mac.eq_ignore_ascii_case(&b.mac_address);
+                        if mac_conflict {
+                            return false;
+                        }
                         (!copy.bt_mac.is_empty()
                             && !b.mac_address.is_empty()
                             && b.mac_address.eq_ignore_ascii_case(&copy.bt_mac))
+                            || (!copy.device_id.is_empty()
+                                && b.endpoint_id
+                                    .as_ref()
+                                    .map_or(false, |ep| ep.eq_ignore_ascii_case(&copy.device_id)))
                             || names_match(&b.name, &copy.device_name)
-                    }) {
-                        copy.device_id = bt.endpoint_id.clone().unwrap_or_default();
-                        if copy.bt_mac.is_empty() && !bt.mac_address.is_empty() {
-                            copy.bt_mac = bt.mac_address.clone();
-                        }
+                    })?;
+                    copy.device_id = bt.endpoint_id.clone().unwrap_or_default();
+                    if copy.bt_mac.is_empty() && !bt.mac_address.is_empty() {
+                        copy.bt_mac = bt.mac_address.clone();
                     }
-                } else if let Some(w) = self
-                    .wired_devices
-                    .iter()
-                    .find(|w| w.id.eq_ignore_ascii_case(&copy.device_id))
-                {
+                    if copy.device_id.is_empty() {
+                        return None;
+                    }
+                } else {
+                    let w = self
+                        .wired_devices
+                        .iter()
+                        .find(|w| w.id.eq_ignore_ascii_case(&copy.device_id))?;
                     copy.device_name = w.name.clone();
                 }
-                copy
+                Some(copy)
             })
             .collect()
     }
 
-    pub fn refresh_from_ui_poll(
-        &mut self,
-        devices: &[AudioDeviceInfo],
-        settings: &AppSettings,
-    ) {
-        let full_devs = merge_with_all_render_endpoints(devices);
-        self.refresh_wired_and_bt_audio_with_saved(&full_devs, settings);
-        if self.visible && self.bt_scan_rx.is_none() && self.bt_enable_rx.is_none() {
-            self.refresh_bt_radio_fast(&full_devs, settings);
+    pub fn build_review_picks(&self) -> Vec<ConfiguredSpeakerPick> {
+        let mut list = self.build_configured_picks();
+        if self.laptop_speaker_enabled {
+            if let Some(ref lap) = self.builtin_laptop {
+                if !list.iter().any(|p| p.device_id.eq_ignore_ascii_case(&lap.device_id)) {
+                    list.push(ConfiguredSpeakerPick {
+                        device_id: lap.device_id.clone(),
+                        device_name: lap.name.clone(),
+                        is_bluetooth: false,
+                        bt_mac: String::new(),
+                        role: self.laptop_speaker_role,
+                    });
+                }
+            }
         }
+        list
     }
 
     pub fn refresh_wired_and_bt_audio_with_saved(
@@ -726,6 +866,8 @@ impl DeviceSetupState {
         settings: &AppSettings,
     ) {
         self.cached_audio_devices = devices.to_vec();
+        self.builtin_laptop = detect_builtin_laptop_speaker(devices);
+        self.cached_settings_snap = settings.clone();
         let _com = ComGuard::enter();
         if let Err(err) = create_enumerator() {
             let msg = format!(
@@ -755,33 +897,39 @@ impl DeviceSetupState {
 
         self.wired_devices = filter_wired_outputs_with_macs(devices, &known_bt_names, &known_bt_macs);
 
-        if self.wired_devices.is_empty() {
+        if self.wired_devices.is_empty() && self.builtin_laptop.is_none() {
             self.wired_status = ScanStatus::NoDevicesFound;
             self.wired_message =
-                "No wired headphones, USB speakers, or HDMI audio outputs are plugged in."
+                "No built-in speakers or wired audio outputs were detected."
                     .to_string();
         } else {
             self.wired_status = ScanStatus::Detected;
-            self.wired_message = format!(
-                "Found {} wired audio output{} ready on your PC.",
-                self.wired_devices.len(),
-                if self.wired_devices.len() == 1 { "" } else { "s" }
-            );
+            self.wired_message = if self.wired_devices.is_empty() {
+                "Built-in Laptop Speaker ready · No external wired jacks plugged in."
+                    .to_string()
+            } else {
+                format!(
+                    "Found {} external wired output{} ready on your PC.",
+                    self.wired_devices.len(),
+                    if self.wired_devices.len() == 1 { "" } else { "s" }
+                )
+            };
         }
 
-        let bt_audio = filter_bluetooth_audio_outputs(devices);
+        let mut bt_audio = filter_bluetooth_audio_outputs(devices);
+        bt_audio.retain(|b| b.endpoint_id.is_some() || b.connected);
         if self.bt_scan_rx.is_none() {
             if self.bt_devices.is_empty() {
                 self.bt_devices = bt_audio;
                 if self.bt_devices.is_empty() {
                     self.bt_status = ScanStatus::ReadyToScan;
                     self.bt_message =
-                        "No active Bluetooth speakers detected yet. Click \"Scan Bluetooth Device\" to search."
+                        "No connected Bluetooth speakers detected right now. Connect one in Windows or click \"Scan Bluetooth Device\"."
                             .to_string();
                 } else {
                     self.bt_status = ScanStatus::Detected;
                     self.bt_message = format!(
-                        "Found {} Bluetooth device{}.",
+                        "Found {} connected Bluetooth device{}.",
                         self.bt_devices.len(),
                         if self.bt_devices.len() == 1 { "" } else { "s" }
                     );
@@ -790,15 +938,17 @@ impl DeviceSetupState {
                 for entry in &mut self.bt_devices {
                     apply_wasapi_match(entry, devices);
                 }
+                self.bt_devices.retain(|b| b.endpoint_id.is_some() || b.connected);
                 for audio_entry in bt_audio {
                     let already = self.bt_devices.iter().any(|b| {
-                        (!b.container_id.is_empty()
-                            && !audio_entry.container_id.is_empty()
-                            && b.container_id.eq_ignore_ascii_case(&audio_entry.container_id))
-                            || (!b.mac_address.is_empty()
-                                && !audio_entry.mac_address.is_empty()
-                                && b.mac_address.eq_ignore_ascii_case(&audio_entry.mac_address))
-                            || names_match(&b.name, &audio_entry.name)
+                        bt_identity_match(
+                            &b.name,
+                            &b.mac_address,
+                            &b.container_id,
+                            &audio_entry.name,
+                            &audio_entry.mac_address,
+                            &audio_entry.container_id,
+                        )
                     });
                     if !already {
                         self.bt_devices.push(audio_entry);
@@ -811,14 +961,22 @@ impl DeviceSetupState {
     }
 
     fn sync_picks_and_disconnected(&mut self, settings: &AppSettings) {
-        // Refresh endpoint IDs for any selected Bluetooth picks that came online or offline
+        // Keep ONLY currently available connected devices on Configure Device (prune disconnected/offline entries)
         for pick in &mut self.selected_picks {
             if pick.is_bluetooth {
                 if let Some(bt) = self.bt_devices.iter().find(|b| {
-                    (!pick.bt_mac.is_empty()
+                    let mac_conflict = !pick.bt_mac.is_empty()
                         && !b.mac_address.is_empty()
-                        && b.mac_address.eq_ignore_ascii_case(&pick.bt_mac))
-                        || names_match(&b.name, &pick.device_name)
+                        && !pick.bt_mac.eq_ignore_ascii_case(&b.mac_address);
+                    !mac_conflict
+                        && ((!pick.bt_mac.is_empty()
+                            && !b.mac_address.is_empty()
+                            && b.mac_address.eq_ignore_ascii_case(&pick.bt_mac))
+                            || (!pick.device_id.is_empty()
+                                && b.endpoint_id
+                                    .as_ref()
+                                    .map_or(false, |ep| ep.eq_ignore_ascii_case(&pick.device_id)))
+                            || names_match(&b.name, &pick.device_name))
                 }) {
                     pick.device_id = bt.endpoint_id.clone().unwrap_or_default();
                     if pick.bt_mac.is_empty() && !bt.mac_address.is_empty() {
@@ -833,8 +991,26 @@ impl DeviceSetupState {
                 .find(|w| w.id.eq_ignore_ascii_case(&pick.device_id))
             {
                 pick.device_name = w.name.clone();
+            } else {
+                pick.device_id.clear();
             }
         }
+        self.selected_picks.retain(|p| {
+            if p.is_bluetooth {
+                self.bt_devices.iter().any(|b| {
+                    let mac_conflict = !p.bt_mac.is_empty()
+                        && !b.mac_address.is_empty()
+                        && !p.bt_mac.eq_ignore_ascii_case(&b.mac_address);
+                    !mac_conflict
+                        && ((!p.bt_mac.is_empty()
+                            && !b.mac_address.is_empty()
+                            && b.mac_address.eq_ignore_ascii_case(&p.bt_mac))
+                            || names_match(&b.name, &p.device_name))
+                })
+            } else {
+                !p.device_id.is_empty()
+            }
+        });
 
         // First unconfigured launch: suggest the default wired output once so user starts smoothly
         if !self.seeded_initial && self.selected_picks.is_empty() && !settings.device_configured {
@@ -855,72 +1031,15 @@ impl DeviceSetupState {
             self.seeded_initial = true;
         }
 
-        // Compute honest disconnected warnings for previously saved devices
+        // Configure Device strictly lists currently available hardware only (zero offline standby clutter)
         self.disconnected_saved_wired_names.clear();
         self.disconnected_saved_bt_names.clear();
-        if !settings.configured_speakers.is_empty() {
-            for saved in &settings.configured_speakers {
-                if saved.is_bluetooth {
-                    let online = self.bt_devices.iter().any(|b| {
-                        b.endpoint_id.is_some()
-                            && ((!saved.bt_mac.is_empty()
-                                && b.mac_address.eq_ignore_ascii_case(&saved.bt_mac))
-                                || names_match(&b.name, &saved.device_name))
-                    });
-                    if !online && !saved.device_name.is_empty() {
-                        self.disconnected_saved_bt_names.push(saved.device_name.clone());
-                    }
-                } else {
-                    let online = self
-                        .wired_devices
-                        .iter()
-                        .any(|w| w.id.eq_ignore_ascii_case(&saved.device_id));
-                    if !online {
-                        self.disconnected_saved_wired_names.push(if saved.device_name.is_empty() {
-                            "Saved wired output".to_string()
-                        } else {
-                            saved.device_name.clone()
-                        });
-                    }
-                }
-            }
-        } else {
-            let saved_wired_id = if !settings.selected_wired_output_id.is_empty() {
-                &settings.selected_wired_output_id
-            } else {
-                &settings.external_device_id
-            };
-            if !saved_wired_id.is_empty()
-                && !self
-                    .wired_devices
-                    .iter()
-                    .any(|d| d.id.eq_ignore_ascii_case(saved_wired_id))
-            {
-                self.disconnected_saved_wired_names.push(
-                    if !settings.selected_wired_output_name.is_empty() {
-                        settings.selected_wired_output_name.clone()
-                    } else {
-                        "Previously saved wired output".to_string()
-                    },
-                );
-            }
-            if !settings.selected_bluetooth_device.is_empty()
-                && !self.bt_devices.iter().any(|b| {
-                    names_match(&b.name, &settings.selected_bluetooth_device)
-                        && b.endpoint_id.is_some()
-                })
-            {
-                self.disconnected_saved_bt_names
-                    .push(settings.selected_bluetooth_device.clone());
-            }
-        }
     }
 
     pub fn start_bluetooth_scan(&mut self) {
         if self.bt_scan_rx.is_some() {
             return;
         }
-        self.show_live_feed = true;
         self.bt_status = ScanStatus::Scanning;
         self.bt_message = "Scanning Bluetooth speakers & headphones nearby...".to_string();
         self.bt_glow_until = None;
@@ -942,6 +1061,16 @@ impl DeviceSetupState {
                     self.testing_device_id.clear();
                     self.testing_until = None;
                     stop_tone = true;
+                }
+            }
+        }
+
+        // Debounce rapid Windows PnP device-change events before triggering one async background rescan
+        if self.pending_dev_event && self.bg_refresh_rx.is_none() {
+            if let Some(at) = self.last_dev_event_at {
+                if now.saturating_duration_since(at) >= Duration::from_millis(350) {
+                    self.pending_dev_event = false;
+                    self.start_background_refresh(self.visible, None);
                 }
             }
         }
@@ -972,6 +1101,45 @@ impl DeviceSetupState {
             self.bt_glow_until = None;
         }
 
+        if let Some(ref rx) = self.bg_refresh_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.bg_refresh_rx = None;
+                let s_snap = self.cached_settings_snap.clone();
+                if let Some(mut sc) = res.bt_scan {
+                    self.bt_radio_count = sc.radio_count.max(1);
+                    sc.devices.retain(|b| b.endpoint_id.is_some() || b.connected);
+                    if !sc.devices.is_empty() || sc.status != ScanStatus::ReadyToScan {
+                        self.bt_status = if sc.devices.is_empty() && sc.status == ScanStatus::Detected {
+                            ScanStatus::NoDevicesFound
+                        } else {
+                            sc.status
+                        };
+                        self.bt_message = if sc.devices.is_empty() && sc.status == ScanStatus::Detected {
+                            "No connected Bluetooth audio devices found right now.".to_string()
+                        } else {
+                            sc.message
+                        };
+                        self.bt_devices = sc.devices;
+                    }
+                    if self.bt_status == ScanStatus::Detected {
+                        self.bt_glow_until = Some(now + Duration::from_millis(650));
+                    }
+                }
+                if let Some(fb) = res.feedback {
+                    if self.bt_action_feedback.is_some() {
+                        self.bt_action_feedback = Some(fb);
+                    }
+                }
+                self.refresh_wired_and_bt_audio_with_saved(&res.full_devices, &s_snap);
+                if self.wired_status == ScanStatus::Detected {
+                    self.wired_glow_until = Some(now + Duration::from_millis(650));
+                }
+                if !res.active_devices.is_empty() {
+                    self.cached_audio_devices = res.active_devices;
+                }
+            }
+        }
+
         if let Some(ref rx) = self.bt_scan_rx {
             if let Ok(outcome) = rx.try_recv() {
                 self.bt_scan_rx = None;
@@ -993,9 +1161,18 @@ impl DeviceSetupState {
         stop_tone
     }
 
-    fn apply_bt_scan_outcome(&mut self, outcome: BtScanOutcome, now: Instant) {
-        self.bt_status = outcome.status;
-        self.bt_message = outcome.message;
+    fn apply_bt_scan_outcome(&mut self, mut outcome: BtScanOutcome, now: Instant) {
+        outcome.devices.retain(|b| b.endpoint_id.is_some() || b.connected);
+        self.bt_status = if outcome.devices.is_empty() && outcome.status == ScanStatus::Detected {
+            ScanStatus::NoDevicesFound
+        } else {
+            outcome.status
+        };
+        self.bt_message = if outcome.devices.is_empty() && outcome.status == ScanStatus::Detected {
+            "No connected Bluetooth audio devices found right now.".to_string()
+        } else {
+            outcome.message
+        };
         self.bt_devices = outcome.devices;
         self.bt_radio_count = outcome.radio_count.max(1);
         if self.bt_status == ScanStatus::Detected {
@@ -1023,7 +1200,8 @@ impl DeviceSetupState {
             .map(|b| b.mac_address.to_ascii_uppercase())
             .collect();
         self.wired_devices = filter_wired_outputs_with_macs(&combined, &bt_names, &bt_macs);
-        if self.wired_devices.is_empty() && self.wired_status == ScanStatus::Detected {
+        self.builtin_laptop = detect_builtin_laptop_speaker(&combined);
+        if self.wired_devices.is_empty() && self.builtin_laptop.is_none() && self.wired_status == ScanStatus::Detected {
             self.wired_status = ScanStatus::NoDevicesFound;
         }
         for pick in &mut self.selected_picks {
@@ -1047,6 +1225,7 @@ impl DeviceSetupState {
 
     pub fn can_save(&self) -> bool {
         !self.selected_picks.is_empty()
+            || (self.laptop_speaker_enabled && self.builtin_laptop.is_some())
             || (self.wired_devices.is_empty() && self.bt_devices.is_empty())
     }
 
@@ -1055,6 +1234,7 @@ impl DeviceSetupState {
         ctx: &egui::Context,
         settings: &AppSettings,
         runtime_warning: &str,
+        blocked_bt_ids: &[String],
     ) -> SetupAction {
         let mut action = SetupAction::None;
         let now = Instant::now();
@@ -1064,176 +1244,21 @@ impl DeviceSetupState {
         let bt_scanning = self.bt_scan_rx.is_some();
         let any_scanning = laptop_scanning || wired_scanning || bt_scanning;
 
-        egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(20.0, 12.0)))
+        egui::TopBottomPanel::bottom("setup_bottom_panel")
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(20.0, 8.0)))
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let container_w = avail.x.min(1160.0).max(320.0);
-                let side_by_side = container_w >= 880.0;
-
-                let feed_h = if self.show_live_feed { 48.0 } else { 0.0 };
-                let review_h = if self.show_review_card { 172.0 } else { 0.0 };
-                let header_est = 72.0_f32;
-                let footer_est = 68.0_f32;
-                let gaps_est = 28.0_f32 + if self.show_live_feed { 10.0 } else { 0.0 } + if self.show_review_card { 10.0 } else { 0.0 };
-
-                let card_h = if side_by_side {
-                    (avail.y - header_est - feed_h - review_h - footer_est - gaps_est - 18.0)
-                        .clamp(240.0, 395.0)
-                } else {
-                    285.0_f32
-                };
-                let total_est_h = if side_by_side {
-                    header_est + feed_h + card_h + review_h + footer_est + gaps_est
-                } else {
-                    avail.y
-                };
-                let top_pad = if side_by_side {
-                    ((avail.y - total_est_h) * 0.42).max(2.0)
-                } else {
-                    2.0
-                };
-
+                let avail_w = ui.available_width();
+                let container_w = avail_w.min(1160.0).max(320.0);
+                let side_pad = ((avail_w - container_w) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
-                    let side_pad = ((avail.x - container_w) * 0.5).max(0.0);
                     if side_pad > 0.0 {
                         ui.add_space(side_pad);
                     }
-
                     ui.allocate_ui_with_layout(
-                        Vec2::new(container_w, avail.y),
+                        Vec2::new(container_w, 0.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
-                            if top_pad > 0.0 {
-                                ui.add_space(top_pad);
-                            }
-
-                            // 1) HEADER BAR (Stagger 0ms)
-                            let (h_alpha, h_slide) =
-                                stagger_anim(self.opened_at, 0, 220, self.reduced_motion);
-                            if h_slide > 0.1 {
-                                ui.add_space(h_slide);
-                            }
-                            ui.scope(|ui| {
-                                ui.multiply_opacity(h_alpha);
-                                self.render_header_bar(ui, any_scanning, time_s, settings);
-                            });
-                            if h_slide > 0.1 {
-                                ui.add_space(-h_slide);
-                            }
-
-                            // Optional Collapsible Live Status Feed (plain-English step timeline)
-                            if self.show_live_feed {
-                                ui.add_space(10.0);
-                                self.render_live_status_feed(
-                                    ui,
-                                    laptop_scanning,
-                                    wired_scanning,
-                                    bt_scanning,
-                                    time_s,
-                                );
-                            }
-
-                            ui.add_space(12.0);
-
-                            // 2) THREE EVENLY BALANCED SETUP CARDS
-                            if side_by_side {
-                                ui.columns(3, |cols| {
-                                    let (a1, s1) =
-                                        stagger_anim(self.opened_at, 55, 240, self.reduced_motion);
-                                    render_stagger_wrapper(&mut cols[0], a1, s1, |ui| {
-                                        self.render_system_card(
-                                            ui,
-                                            card_h,
-                                            laptop_scanning,
-                                            time_s,
-                                            settings.show_technical_details,
-                                        );
-                                    });
-
-                                    let (a2, s2) =
-                                        stagger_anim(self.opened_at, 110, 240, self.reduced_motion);
-                                    render_stagger_wrapper(&mut cols[1], a2, s2, |ui| {
-                                        if let Some(act) = self.render_wired_card(
-                                            ui,
-                                            card_h,
-                                            wired_scanning,
-                                            time_s,
-                                            settings,
-                                        ) {
-                                            action = act;
-                                        }
-                                    });
-
-                                    let (a3, s3) =
-                                        stagger_anim(self.opened_at, 165, 240, self.reduced_motion);
-                                    render_stagger_wrapper(&mut cols[2], a3, s3, |ui| {
-                                        if let Some(act) = self.render_bluetooth_card(
-                                            ui,
-                                            card_h,
-                                            bt_scanning,
-                                            time_s,
-                                            settings,
-                                            runtime_warning,
-                                        ) {
-                                            action = act;
-                                        }
-                                    });
-                                });
-                            } else {
-                                let scroll_h = (avail.y - header_est - footer_est - feed_h - review_h - 32.0).max(180.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(container_w, scroll_h),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ScrollArea::vertical().auto_shrink([false, false]).show(
-                                            ui,
-                                            |ui| {
-                                                self.render_system_card(
-                                                    ui,
-                                                    card_h,
-                                                    laptop_scanning,
-                                                    time_s,
-                                                    settings.show_technical_details,
-                                                );
-                                                ui.add_space(12.0);
-                                                if let Some(act) = self.render_wired_card(
-                                                    ui,
-                                                    card_h,
-                                                    wired_scanning,
-                                                    time_s,
-                                                    settings,
-                                                ) {
-                                                    action = act;
-                                                }
-                                                ui.add_space(12.0);
-                                                if let Some(act) = self.render_bluetooth_card(
-                                                    ui,
-                                                    card_h,
-                                                    bt_scanning,
-                                                    time_s,
-                                                    settings,
-                                                    runtime_warning,
-                                                ) {
-                                                    action = act;
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-                            }
-
-                            // Reviewable Setup Summary & Human-in-the-Loop Approval Card
-                            if self.show_review_card {
-                                ui.add_space(10.0);
-                                if let Some(act) = self.render_review_approval_card(ui, settings) {
-                                    action = act;
-                                }
-                            }
-
-                            ui.add_space(12.0);
-
-                            // 3) BOTTOM SUMMARY & ACTION BAR (Stagger 220ms)
                             let (f_alpha, f_slide) =
                                 stagger_anim(self.opened_at, 220, 240, self.reduced_motion);
                             if f_slide > 0.1 {
@@ -1250,6 +1275,233 @@ impl DeviceSetupState {
                 });
             });
 
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(20.0, 12.0)))
+            .show(ctx, |ui| {
+                let avail = ui.available_size();
+                let container_w = avail.x.min(1160.0).max(320.0);
+                let side_by_side = container_w >= 880.0;
+                let min_card_h = if side_by_side { 280.0_f32 } else { 220.0_f32 };
+                // Use independent inner card lists when wide + tall enough; fall back to single outer page scroll on small/stacked viewports so scrolling never conflicts.
+                let use_inner_scroll = side_by_side && !self.show_review_card && avail.y >= 460.0;
+                let side_pad = ((avail.x - container_w) * 0.5).max(0.0);
+
+                if use_inner_scroll {
+                    ui.horizontal(|ui| {
+                        if side_pad > 0.0 {
+                            ui.add_space(side_pad);
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(container_w, avail.y),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                let (h_alpha, h_slide) =
+                                    stagger_anim(self.opened_at, 0, 220, self.reduced_motion);
+                                if h_slide > 0.1 {
+                                    ui.add_space(h_slide);
+                                }
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(h_alpha);
+                                    self.render_header_bar(
+                                        ui,
+                                        any_scanning,
+                                        time_s,
+                                        settings,
+                                        blocked_bt_ids,
+                                    );
+                                });
+                                if h_slide > 0.1 {
+                                    ui.add_space(-h_slide);
+                                }
+
+                                ui.add_space(12.0);
+                                let fixed_h = Some((ui.available_height() - 14.0).max(300.0));
+                                ui.columns(3, |cols| {
+                                    let (a1, s1) =
+                                        stagger_anim(self.opened_at, 55, 240, self.reduced_motion);
+                                    render_stagger_wrapper(&mut cols[0], a1, s1, |ui| {
+                                        self.render_system_card(
+                                            ui,
+                                            fixed_h,
+                                            min_card_h,
+                                            laptop_scanning,
+                                            time_s,
+                                            settings.show_technical_details,
+                                        );
+                                    });
+
+                                    let (a2, s2) =
+                                        stagger_anim(self.opened_at, 110, 240, self.reduced_motion);
+                                    render_stagger_wrapper(&mut cols[1], a2, s2, |ui| {
+                                        if let Some(act) = self.render_wired_card(
+                                            ui,
+                                            fixed_h,
+                                            min_card_h,
+                                            true,
+                                            wired_scanning,
+                                            time_s,
+                                            settings,
+                                        ) {
+                                            action = act;
+                                        }
+                                    });
+
+                                    let (a3, s3) =
+                                        stagger_anim(self.opened_at, 165, 240, self.reduced_motion);
+                                    render_stagger_wrapper(&mut cols[2], a3, s3, |ui| {
+                                        if let Some(act) = self.render_bluetooth_card(
+                                            ui,
+                                            fixed_h,
+                                            min_card_h,
+                                            true,
+                                            bt_scanning,
+                                            time_s,
+                                            settings,
+                                            runtime_warning,
+                                            blocked_bt_ids,
+                                        ) {
+                                            action = act;
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                    });
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("setup_outer_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if side_pad > 0.0 {
+                                    ui.add_space(side_pad);
+                                }
+
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(container_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        let (h_alpha, h_slide) =
+                                            stagger_anim(self.opened_at, 0, 220, self.reduced_motion);
+                                        if h_slide > 0.1 {
+                                            ui.add_space(h_slide);
+                                        }
+                                        ui.scope(|ui| {
+                                            ui.multiply_opacity(h_alpha);
+                                            self.render_header_bar(
+                                                ui,
+                                                any_scanning,
+                                                time_s,
+                                                settings,
+                                                blocked_bt_ids,
+                                            );
+                                        });
+                                        if h_slide > 0.1 {
+                                            ui.add_space(-h_slide);
+                                        }
+
+                                        ui.add_space(12.0);
+
+                                        if side_by_side {
+                                            ui.columns(3, |cols| {
+                                                let (a1, s1) =
+                                                    stagger_anim(self.opened_at, 55, 240, self.reduced_motion);
+                                                render_stagger_wrapper(&mut cols[0], a1, s1, |ui| {
+                                                    self.render_system_card(
+                                                        ui,
+                                                        None,
+                                                        min_card_h,
+                                                        laptop_scanning,
+                                                        time_s,
+                                                        settings.show_technical_details,
+                                                    );
+                                                });
+
+                                                let (a2, s2) =
+                                                    stagger_anim(self.opened_at, 110, 240, self.reduced_motion);
+                                                render_stagger_wrapper(&mut cols[1], a2, s2, |ui| {
+                                                    if let Some(act) = self.render_wired_card(
+                                                        ui,
+                                                        None,
+                                                        min_card_h,
+                                                        false,
+                                                        wired_scanning,
+                                                        time_s,
+                                                        settings,
+                                                    ) {
+                                                        action = act;
+                                                    }
+                                                });
+
+                                                let (a3, s3) =
+                                                    stagger_anim(self.opened_at, 165, 240, self.reduced_motion);
+                                                render_stagger_wrapper(&mut cols[2], a3, s3, |ui| {
+                                                    if let Some(act) = self.render_bluetooth_card(
+                                                        ui,
+                                                        None,
+                                                        min_card_h,
+                                                        false,
+                                                        bt_scanning,
+                                                        time_s,
+                                                        settings,
+                                                        runtime_warning,
+                                                        blocked_bt_ids,
+                                                    ) {
+                                                        action = act;
+                                                    }
+                                                });
+                                            });
+                                        } else {
+                                            self.render_system_card(
+                                                ui,
+                                                None,
+                                                min_card_h,
+                                                laptop_scanning,
+                                                time_s,
+                                                settings.show_technical_details,
+                                            );
+                                            ui.add_space(12.0);
+                                            if let Some(act) = self.render_wired_card(
+                                                ui,
+                                                None,
+                                                min_card_h,
+                                                false,
+                                                wired_scanning,
+                                                time_s,
+                                                settings,
+                                            ) {
+                                                action = act;
+                                            }
+                                            ui.add_space(12.0);
+                                            if let Some(act) = self.render_bluetooth_card(
+                                                ui,
+                                                None,
+                                                min_card_h,
+                                                false,
+                                                bt_scanning,
+                                                time_s,
+                                                settings,
+                                                runtime_warning,
+                                                blocked_bt_ids,
+                                            ) {
+                                                action = act;
+                                            }
+                                        }
+
+                                        if self.show_review_card {
+                                            ui.add_space(10.0);
+                                            if let Some(act) = self.render_review_approval_card(ui, settings) {
+                                                action = act;
+                                            }
+                                        }
+                                        ui.add_space(16.0);
+                                    },
+                                );
+                            });
+                        });
+                }
+            });
+
         action
     }
 
@@ -1259,7 +1511,10 @@ impl DeviceSetupState {
         any_scanning: bool,
         time_s: f32,
         settings: &AppSettings,
+        blocked_bt_ids: &[String],
     ) {
+        let ready_spks_cnt = self.ready_speaker_count(blocked_bt_ids);
+
         studio_elevated_frame(false, false, 0.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 crate::brand_icon::paint_brand_logo(
@@ -1270,23 +1525,13 @@ impl DeviceSetupState {
                     time_s,
                     self.reduced_motion,
                 );
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("Configure Device")
-                            .size(19.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Let's check your real speakers and Bluetooth audio so every channel routes cleanly",
-                        )
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                    );
-                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("CenterStage Audio")
+                        .size(16.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if refresh_action_button(
@@ -1298,133 +1543,39 @@ impl DeviceSetupState {
                         self.reduced_motion,
                         "Rescan system platform, wired audio outputs, and Bluetooth speakers",
                     ) {
-                        let (fresh, _) = list_all_devices();
-                        self.trigger_full_rescan(&fresh, settings);
+                        self.trigger_full_rescan(&self.cached_audio_devices.clone(), settings);
                     }
-                    ui.add_space(4.0);
-                    let steps_lbl = if self.show_live_feed {
-                        "Hide Live Steps"
-                    } else {
-                        "Live Steps"
-                    };
-                    if micro_button(
-                        ui,
-                        "toggle_steps_btn",
-                        steps_lbl,
-                        self.show_live_feed,
-                        TEAL_SUBTLE,
-                        "Show or hide the plain-English device scan timeline",
-                    ) {
-                        self.show_live_feed = !self.show_live_feed;
-                    }
+                    ui.add_space(8.0);
+                    Frame::none()
+                        .fill(BG_CARD_LOW)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::symmetric(10.0, 5.0))
+                        .rounding(Rounding::same(99.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                                let dot_c = if ready_spks_cnt > 0 { STATUS_SUCCESS } else { ACCENT_AMBER };
+                                ui.painter().circle_filled(dr.center(), 3.6_f32, dot_c);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{ready_spks_cnt} speaker{} ready",
+                                        if ready_spks_cnt == 1 { "" } else { "s" }
+                                    ))
+                                    .size(11.5)
+                                    .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
                 });
             });
         });
     }
 
-    fn render_live_status_feed(
-        &mut self,
-        ui: &mut Ui,
-        laptop_scanning: bool,
-        wired_scanning: bool,
-        bt_scanning: bool,
-        time_s: f32,
-    ) {
-        Frame::none()
-            .fill(ROW_BG_IDLE)
-            .stroke(Stroke::new(1.0_f32, CARD_BORDER_CRISP))
-            .inner_margin(Margin::symmetric(14.0, 9.0))
-            .rounding(Rounding::same(10.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let s1_done = !laptop_scanning;
-                    let s2_done = !wired_scanning;
-                    let s3_done = !bt_scanning;
-                    let any_scan = laptop_scanning || wired_scanning || bt_scanning;
-                    let ready_cnt = self.audio_ready_selected_count();
-
-                    if !any_scan && ready_cnt > 0 {
-                        let c_msg = format!("Connecting selected speakers... ({ready_cnt} active)");
-                        feed_step_pill(ui, &c_msg, false, true, time_s, self.reduced_motion);
-                        feed_arrow(ui);
-                        feed_step_pill(
-                            ui,
-                            "Checking delay for each device...",
-                            false,
-                            true,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                        feed_arrow(ui);
-                        feed_step_pill(
-                            ui,
-                            "Syncing all outputs...",
-                            false,
-                            true,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                        feed_arrow(ui);
-                        feed_step_pill(ui, "Ready", false, true, time_s, self.reduced_motion);
-                    } else {
-                        let all_done = s1_done && s2_done && s3_done;
-                        feed_step_pill(
-                            ui,
-                            if laptop_scanning { "Checking your PC..." } else { "PC details ready" },
-                            laptop_scanning,
-                            s1_done,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                        feed_arrow(ui);
-                        feed_step_pill(
-                            ui,
-                            if wired_scanning {
-                                "Reading wired headphones..."
-                            } else if self.wired_devices.is_empty() {
-                                "No wired outputs plugged in"
-                            } else {
-                                "Wired speakers ready"
-                            },
-                            wired_scanning,
-                            s2_done,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                        feed_arrow(ui);
-                        feed_step_pill(
-                            ui,
-                            if bt_scanning {
-                                "Scanning Bluetooth speakers..."
-                            } else if self.bt_devices.is_empty() {
-                                "Bluetooth ready to scan"
-                            } else {
-                                "Bluetooth list updated"
-                            },
-                            bt_scanning,
-                            s3_done,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                        feed_arrow(ui);
-                        feed_step_pill(
-                            ui,
-                            if all_done { "All set!" } else { "Finishing up..." },
-                            !all_done,
-                            all_done,
-                            time_s,
-                            self.reduced_motion,
-                        );
-                    }
-                });
-            });
-    }
-
     fn render_system_card(
         &mut self,
         ui: &mut Ui,
-        card_h: f32,
+        fixed_card_h: Option<f32>,
+        min_card_h: f32,
         scanning: bool,
         time_s: f32,
         show_technical: bool,
@@ -1437,8 +1588,13 @@ impl DeviceSetupState {
         let glow_t = glow_factor(self.laptop_glow_until, self.reduced_motion);
 
         let resp = studio_elevated_frame(scanning, false, glow_t).show(ui, |ui| {
-            ui.set_min_height(card_h);
-            ui.set_max_height(card_h);
+            if let Some(fh) = fixed_card_h {
+                let ih = (fh - 34.0).max(200.0);
+                ui.set_min_height(ih);
+                ui.set_max_height(ih);
+            } else {
+                ui.set_min_height(min_card_h);
+            }
 
             card_header_animated(
                 ui,
@@ -1528,7 +1684,9 @@ impl DeviceSetupState {
     fn render_wired_card(
         &mut self,
         ui: &mut Ui,
-        card_h: f32,
+        fixed_card_h: Option<f32>,
+        min_card_h: f32,
+        inner_scroll: bool,
         scanning: bool,
         time_s: f32,
         settings: &AppSettings,
@@ -1540,35 +1698,210 @@ impl DeviceSetupState {
             self.wired_status
         };
         let glow_t = glow_factor(self.wired_glow_until, self.reduced_motion);
+        let lap_selected = usize::from(self.laptop_speaker_enabled && self.builtin_laptop.is_some());
         let wired_sel_cnt = self.wired_selected_count();
-        let wired_testing = self
-            .wired_devices
-            .iter()
-            .any(|w| !self.testing_device_id.is_empty() && w.id.eq_ignore_ascii_case(&self.testing_device_id));
+        let card2_sel_cnt = wired_sel_cnt + lap_selected;
+        let lap_testing = self.builtin_laptop.as_ref().map_or(false, |l| {
+            !self.testing_device_id.is_empty() && l.device_id.eq_ignore_ascii_case(&self.testing_device_id)
+        });
+        let wired_testing = lap_testing
+            || self
+                .wired_devices
+                .iter()
+                .any(|w| !self.testing_device_id.is_empty() && w.id.eq_ignore_ascii_case(&self.testing_device_id));
 
         let resp = studio_elevated_frame(scanning, wired_testing, glow_t).show(ui, |ui| {
-            ui.set_min_height(card_h);
-            ui.set_max_height(card_h);
+            if let Some(fh) = fixed_card_h {
+                let ih = (fh - 34.0).max(200.0);
+                ui.set_min_height(ih);
+                ui.set_max_height(ih);
+            } else {
+                ui.set_min_height(min_card_h);
+            }
 
             card_header_animated(
                 ui,
-                "2. Wired Audio Outputs",
+                "2. Built-in & Wired Outputs",
                 display_status,
-                Some(wired_sel_cnt),
+                Some(card2_sel_cnt),
                 time_s,
                 glow_t,
                 self.reduced_motion,
             );
-            ui.add_space(2.0);
-            ui.add(
-                Label::new(
-                    RichText::new("Select one or more wired outputs (3.5mm jack, USB DAC, HDMI)")
-                        .size(11.8)
-                        .color(TEXT_MUTED),
-                )
-                .wrap(),
+            ui.add_space(4.0);
+
+            // Built-in Laptop Speaker Control Panel
+            let lap_snap = self.builtin_laptop.clone();
+            let lap_active = self.laptop_speaker_enabled && lap_snap.is_some();
+            let lap_border = if lap_testing || lap_active {
+                ACCENT_CYAN.linear_multiply(if lap_testing { 0.9 } else { 0.55 })
+            } else {
+                BORDER_LINE
+            };
+            Frame::none()
+                .fill(if lap_active { ROW_BG_SELECTED } else { ROW_BG_IDLE })
+                .stroke(Stroke::new(1.0_f32, lap_border))
+                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .rounding(Rounding::same(10.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.5;
+                            ui.label(
+                                RichText::new("Laptop Speaker (Built-in)")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            let name_txt = lap_snap
+                                .as_ref()
+                                .map(|l| l.name.as_str())
+                                .unwrap_or("No internal speaker detected");
+                            ui.add(
+                                Label::new(
+                                    RichText::new(name_txt)
+                                        .size(12.2)
+                                        .strong()
+                                        .color(if lap_active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let enabled_ui = lap_snap.is_some();
+                            ui.add_enabled_ui(enabled_ui, |ui| {
+                                if setup_toggle_switch(
+                                    ui,
+                                    "lap_spkr_toggle",
+                                    self.laptop_speaker_enabled,
+                                    ACCENT_CYAN,
+                                    "Enable or disable built-in Laptop Speaker (turn off for Bluetooth-only playback)",
+                                ) {
+                                    self.laptop_speaker_enabled = !self.laptop_speaker_enabled;
+                                    if !self.laptop_speaker_enabled && lap_testing {
+                                        self.testing_device_id.clear();
+                                        self.testing_until = None;
+                                        out_action = Some(SetupAction::StopTone);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let (badge_lbl, badge_bg, badge_bd, badge_fg) = if lap_snap.is_none() {
+                                (
+                                    "Unavailable",
+                                    Color32::from_rgb(38, 46, 61),
+                                    Color32::from_rgb(100, 116, 139),
+                                    Color32::from_rgb(203, 213, 225),
+                                )
+                            } else if !self.laptop_speaker_enabled {
+                                (
+                                    "Disabled",
+                                    Color32::from_rgb(38, 46, 61),
+                                    Color32::from_rgb(100, 116, 139),
+                                    Color32::from_rgb(203, 213, 225),
+                                )
+                            } else if self.laptop_speaker_muted {
+                                (
+                                    "Muted",
+                                    Color32::from_rgb(56, 37, 16),
+                                    ACCENT_AMBER,
+                                    Color32::from_rgb(252, 211, 77),
+                                )
+                            } else {
+                                (
+                                    "Active",
+                                    Color32::from_rgb(16, 43, 53),
+                                    ACCENT_CYAN,
+                                    Color32::from_rgb(125, 243, 252),
+                                )
+                            };
+                            Frame::none()
+                                .fill(badge_bg)
+                                .stroke(Stroke::new(1.0_f32, badge_bd))
+                                .inner_margin(Margin::symmetric(7.0, 2.0))
+                                .rounding(Rounding::same(6.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge_lbl).size(10.0).strong().color(badge_fg));
+                                });
+                        });
+                    });
+
+                    if let Some(ref lap) = lap_snap {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let m_lbl = if self.laptop_speaker_muted { "Unmute" } else { "Mute" };
+                            let m_tint = if self.laptop_speaker_muted { ACCENT_AMBER } else { TEXT_MUTED };
+                            if compact_inline_btn(ui, "lap_mute_btn", m_lbl, m_tint) {
+                                self.laptop_speaker_muted = !self.laptop_speaker_muted;
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(self.laptop_speaker_enabled, |ui| {
+                                    if row_test_tone_button(
+                                        ui,
+                                        "lap_spkr_test",
+                                        lap_testing,
+                                        time_s,
+                                        self.reduced_motion,
+                                        "Play verification chime strictly on built-in Laptop Speaker",
+                                    ) {
+                                        if lap_testing {
+                                            self.testing_device_id.clear();
+                                            self.testing_until = None;
+                                            out_action = Some(SetupAction::StopTone);
+                                        } else {
+                                            self.testing_device_id = lap.device_id.clone();
+                                            self.testing_until =
+                                                Some(Instant::now() + Duration::from_millis(2200));
+                                            out_action = Some(SetupAction::PlayDeviceTone(
+                                                lap.device_id.clone(),
+                                                self.laptop_speaker_role,
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(self.laptop_speaker_enabled && !self.laptop_speaker_muted, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Volume").size(10.5).color(TEXT_MUTED));
+                                let mut gdb = self.laptop_speaker_gain_db as f32;
+                                ui.scope(|ui| {
+                                    ui.visuals_mut().widgets.inactive.bg_fill = BG_CONTROL;
+                                    ui.visuals_mut().widgets.hovered.bg_fill = ROW_BG_HOVER;
+                                    ui.visuals_mut().selection.bg_fill = ACCENT_CYAN;
+                                    ui.spacing_mut().slider_width = (ui.available_width() - 96.0).clamp(72.0, 180.0);
+                                    let sl = ui.add(
+                                        egui::Slider::new(&mut gdb, -24.0..=12.0)
+                                            .show_value(false),
+                                    );
+                                    if sl.changed() {
+                                        self.laptop_speaker_gain_db = gdb as f64;
+                                        self.set_device_gain_db(&lap.device_id, gdb as f64);
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("{:+.1} dB", self.laptop_speaker_gain_db))
+                                        .size(10.5)
+                                        .family(FontFamily::Monospace)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("External Wired Outputs (3.5mm, USB DAC, HDMI)")
+                    .size(11.2)
+                    .strong()
+                    .color(TEXT_MUTED),
             );
-            ui.add_space(10.0);
+            ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 if refresh_action_button(
@@ -1580,18 +1913,17 @@ impl DeviceSetupState {
                     self.reduced_motion,
                     "Check Windows audio outputs and refresh real device names",
                 ) {
-                    let (fresh, _) = list_all_devices();
-                    self.trigger_wired_verify(&fresh, settings);
+                    self.trigger_wired_verify(&self.cached_audio_devices.clone(), settings);
                 }
 
                 if wired_sel_cnt > 0
                     && micro_button(
                         ui,
                         "wired_clear_btn",
-                        "Clear Selection",
+                        "Clear Wired",
                         false,
                         TEXT_MUTED,
-                        "Uncheck all wired speaker selections without clearing the scan list",
+                        "Uncheck external wired speaker selections",
                     )
                 {
                     if let Some(act) = self.clear_wired_selections() {
@@ -1600,148 +1932,118 @@ impl DeviceSetupState {
                 }
             });
 
-            ui.add_space(8.0);
-            if let Some(first_dis) = self.disconnected_saved_wired_names.first() {
-                let msg = if self.disconnected_saved_wired_names.len() == 1 {
-                    format!("Saved device \"{first_dis}\" is currently disconnected.")
-                } else {
-                    format!(
-                        "{} saved wired devices are currently disconnected (including \"{}\").",
-                        self.disconnected_saved_wired_names.len(),
-                        first_dis
-                    )
-                };
-                notice_pill(ui, &msg, ACCENT_AMBER);
-                ui.add_space(6.0);
-            }
-            if !self.wired_message.is_empty() {
-                let msg_txt = if settings.show_technical_details {
-                    self.wired_message.clone()
-                } else if self.wired_devices.is_empty() {
-                    "No wired headphones, USB speakers, or HDMI audio outputs are plugged in right now."
-                        .to_string()
-                } else {
-                    format!(
-                        "{} wired speaker output{} available — check any to include.",
-                        self.wired_devices.len(),
-                        if self.wired_devices.len() == 1 { "" } else { "s" }
-                    )
-                };
-                ui.add(Label::new(RichText::new(msg_txt).size(11.5).color(TEXT_MUTED)).wrap());
-                ui.add_space(6.0);
-            }
-
+            ui.add_space(6.0);
             if self.wired_devices.is_empty() {
                 let empty_msg = if self.wired_status == ScanStatus::PermissionNeeded {
                     "Audio permission or Windows Sound access is needed to read your output names."
                 } else {
-                    "No wired outputs connected. Plug in headphones, a USB DAC, or an HDMI display, then click Verify Audio Access."
+                    "No wired headphones, USB DAC, or HDMI outputs connected right now — optional when using Laptop or Bluetooth speakers."
                 };
                 empty_state_box(ui, empty_msg);
             } else {
-                let conflicts = detect_role_conflicts(
-                    self.selected_picks
-                        .iter()
-                        .filter(|p| !p.device_id.is_empty()),
-                );
-                let list_h = (ui.available_height() - 6.0).max(88.0);
                 let wired_snapshot = self.wired_devices.clone();
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), list_h),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("wired_dev_scroll")
-                            .auto_shrink([false, false])
-                            .max_height(list_h)
-                            .show(ui, |ui| {
-                                ui.add_space(2.0);
-                                let mut toggle_target: Option<WiredOutputDevice> = None;
-                                for dev in &wired_snapshot {
-                                    let pick_idx = self.find_wired_pick_idx(&dev.id);
-                                    let selected = pick_idx.is_some();
-                                    let current_role = pick_idx
-                                        .map(|i| self.selected_picks[i].role)
-                                        .unwrap_or(SpeakerRole::FrontLR);
-                                    let role_conflicted = selected
-                                        && conflicts.iter().any(|(r, _)| *r == current_role);
-                                    let is_testing = selected
-                                        && !self.testing_device_id.is_empty()
-                                        && self.testing_device_id.eq_ignore_ascii_case(&dev.id);
+                let time_s = time_s;
+                let reduced = self.reduced_motion;
+                let mut render_wired_list = |ui: &mut Ui| {
+                    Frame::none()
+                        .inner_margin(Margin {
+                            left: 2.0,
+                            right: 10.0,
+                            top: 6.0,
+                            bottom: 20.0,
+                        })
+                        .show(ui, |ui| {
+                            let mut toggle_target: Option<WiredOutputDevice> = None;
+                            for dev in &wired_snapshot {
+                                let pick_idx = self.find_wired_pick_idx(&dev.id);
+                                let selected = pick_idx.is_some();
+                                let current_role = pick_idx
+                                    .map(|i| self.selected_picks[i].role)
+                                    .unwrap_or(SpeakerRole::FrontLR);
+                                let is_testing = selected
+                                    && !self.testing_device_id.is_empty()
+                                    && self.testing_device_id.eq_ignore_ascii_case(&dev.id);
 
-                                    let subtitle = if settings.show_technical_details {
-                                        format!(
-                                            "{} · {} Hz · {} ch{}",
-                                            dev.kind_label,
-                                            dev.sample_rate,
-                                            dev.channels,
-                                            if dev.is_default { " · Default" } else { "" }
-                                        )
-                                    } else if dev.is_default {
-                                        format!("{} · System Default", dev.kind_label)
-                                    } else {
-                                        dev.kind_label.clone()
-                                    };
+                                let subtitle = if settings.show_technical_details {
+                                    format!(
+                                        "{} · {} Hz · {} ch{}",
+                                        dev.kind_label,
+                                        dev.sample_rate,
+                                        dev.channels,
+                                        if dev.is_default { " · Default" } else { "" }
+                                    )
+                                } else if dev.is_default {
+                                    format!("{} · System Default", dev.kind_label)
+                                } else {
+                                    dev.kind_label.clone()
+                                };
 
-                                    let mut edit_role = current_role;
-                                    let mut role_changed = false;
-                                    let mut test_clicked = false;
-                                    let row_clicked = studio_multi_device_row(
-                                        ui,
-                                        &format!("wrow_{}", dev.id),
-                                        &dev.name,
-                                        &subtitle,
-                                        &dev.short_chip,
-                                        BadgeTone::Cyan,
-                                        selected,
-                                        true,
-                                        is_testing,
-                                        role_conflicted,
-                                        None,
-                                        None,
-                                        false,
-                                        None,
-                                        &mut edit_role,
-                                        &mut role_changed,
-                                        &mut test_clicked,
-                                        ACCENT_CYAN,
-                                        time_s,
-                                        self.reduced_motion,
-                                    );
-                                    if row_clicked {
-                                        toggle_target = Some(dev.clone());
+                                let mut test_clicked = false;
+                                let mut dev_gain = self.default_gain_for_role(settings, &dev.id, current_role);
+                                let mut gain_changed = false;
+                                let row_clicked = studio_multi_device_row(
+                                    ui,
+                                    &format!("wrow_{}", dev.id),
+                                    &dev.name,
+                                    &subtitle,
+                                    &dev.short_chip,
+                                    BadgeTone::Cyan,
+                                    selected,
+                                    true,
+                                    is_testing,
+                                    None,
+                                    None,
+                                    false,
+                                    None,
+                                    Some((&mut dev_gain, &mut gain_changed)),
+                                    &mut test_clicked,
+                                    ACCENT_CYAN,
+                                    time_s,
+                                    reduced,
+                                );
+                                if row_clicked {
+                                    toggle_target = Some(dev.clone());
+                                }
+                                if pick_idx.is_some() {
+                                    if gain_changed {
+                                        self.set_device_gain_db(&dev.id, dev_gain);
                                     }
-                                    if let Some(i) = pick_idx {
-                                        if role_changed {
-                                            self.selected_picks[i].role = edit_role;
-                                        }
-                                        if test_clicked {
-                                            if is_testing {
-                                                self.testing_device_id.clear();
-                                                self.testing_until = None;
-                                                out_action = Some(SetupAction::StopTone);
-                                            } else {
-                                                self.testing_device_id = dev.id.clone();
-                                                self.testing_until =
-                                                    Some(Instant::now() + Duration::from_millis(2200));
-                                                out_action = Some(SetupAction::PlayDeviceTone(
-                                                    dev.id.clone(),
-                                                    edit_role,
-                                                ));
-                                            }
+                                    if test_clicked {
+                                        if is_testing {
+                                            self.testing_device_id.clear();
+                                            self.testing_until = None;
+                                            out_action = Some(SetupAction::StopTone);
+                                        } else {
+                                            self.testing_device_id = dev.id.clone();
+                                            self.testing_until =
+                                                Some(Instant::now() + Duration::from_millis(2200));
+                                            out_action = Some(SetupAction::PlayDeviceTone(
+                                                dev.id.clone(),
+                                                current_role,
+                                            ));
                                         }
                                     }
-                                    ui.add_space(7.0);
                                 }
-                                if let Some(dev) = toggle_target {
-                                    if let Some(act) = self.toggle_wired_device(&dev) {
-                                        out_action = Some(act);
-                                    }
+                                ui.add_space(7.0);
+                            }
+                            if let Some(dev) = toggle_target {
+                                if let Some(act) = self.toggle_wired_device(&dev) {
+                                    out_action = Some(act);
                                 }
-                                ui.add_space(10.0);
-                            });
-                    },
-                );
+                            }
+                        });
+                };
+
+                if inner_scroll {
+                    let list_h = (ui.available_height() - 4.0).max(96.0);
+                    ScrollArea::vertical()
+                        .id_salt("wired_dev_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(list_h)
+                        .show(ui, render_wired_list);
+                } else {
+                    render_wired_list(ui);
+                }
             }
         });
 
@@ -1754,11 +2056,14 @@ impl DeviceSetupState {
     fn render_bluetooth_card(
         &mut self,
         ui: &mut Ui,
-        card_h: f32,
+        fixed_card_h: Option<f32>,
+        min_card_h: f32,
+        inner_scroll: bool,
         scanning: bool,
         time_s: f32,
         settings: &AppSettings,
         runtime_warning: &str,
+        blocked_bt_ids: &[String],
     ) -> Option<SetupAction> {
         let mut out_action = None;
         let glow_t = glow_factor(self.bt_glow_until, self.reduced_motion);
@@ -1771,8 +2076,13 @@ impl DeviceSetupState {
         let enabling = self.bt_enable_rx.is_some();
 
         let resp = studio_elevated_frame(scanning || enabling, bt_testing, glow_t).show(ui, |ui| {
-            ui.set_min_height(card_h);
-            ui.set_max_height(card_h);
+            if let Some(fh) = fixed_card_h {
+                let ih = (fh - 34.0).max(200.0);
+                ui.set_min_height(ih);
+                ui.set_max_height(ih);
+            } else {
+                ui.set_min_height(min_card_h);
+            }
 
             card_header_animated(
                 ui,
@@ -1784,10 +2094,25 @@ impl DeviceSetupState {
                 self.reduced_motion,
             );
             ui.add_space(2.0);
+            let active_bt_count = self
+                .bt_devices
+                .iter()
+                .filter(|b| {
+                    b.endpoint_id.as_ref().map_or(false, |ep| {
+                        !blocked_bt_ids.iter().any(|blk| blk.eq_ignore_ascii_case(ep))
+                    })
+                })
+                .count();
+            let avail_bt_count = self.bt_devices.len();
+            let bt_sub = if avail_bt_count == 0 {
+                "Showing only connected Bluetooth audio devices".to_string()
+            } else {
+                format!("{avail_bt_count} connected ({active_bt_count} audio ready)")
+            };
             ui.add(
                 Label::new(
-                    RichText::new("Select one or more Bluetooth speakers & assign surround or stereo roles")
-                        .size(11.8)
+                    RichText::new(bt_sub)
+                        .size(11.6)
                         .color(TEXT_MUTED),
                 )
                 .wrap(),
@@ -1807,7 +2132,7 @@ impl DeviceSetupState {
                         scanning,
                         time_s,
                         self.reduced_motion,
-                        "Search paired and nearby Bluetooth speakers",
+                        "Scan currently connected Bluetooth speakers and audio endpoints",
                     ) {
                         self.start_bluetooth_scan();
                     }
@@ -1829,7 +2154,7 @@ impl DeviceSetupState {
                         "Clear Selection",
                         false,
                         TEXT_MUTED,
-                        "Uncheck all Bluetooth selections without clearing the scan list",
+                        "Uncheck all Bluetooth selections without clearing the live list",
                     )
                 {
                     if let Some(act) = self.clear_bt_selections() {
@@ -1839,7 +2164,9 @@ impl DeviceSetupState {
             });
 
             ui.add_space(6.0);
-            if runtime_warning.contains("Bluetooth adapter allows 1 active audio stream") {
+            let adapter_limit_warn = !blocked_bt_ids.is_empty()
+                || runtime_warning.contains("1 active audio stream");
+            if adapter_limit_warn && !runtime_warning.is_empty() {
                 notice_pill(ui, runtime_warning, ACCENT_AMBER);
                 ui.add_space(5.0);
             } else if let Some((ref fb_msg, is_err)) = self.bt_action_feedback {
@@ -1851,33 +2178,6 @@ impl DeviceSetupState {
                 ui.add_space(5.0);
             }
 
-            let active_bt_count = self.bt_devices.iter().filter(|b| b.endpoint_id.is_some()).count();
-            let has_conn_no_a2dp = self
-                .bt_devices
-                .iter()
-                .any(|b| b.connected && b.endpoint_id.is_none());
-            if active_bt_count >= 1 && has_conn_no_a2dp && self.bt_radio_count <= 1 {
-                notice_pill(
-                    ui,
-                    "1 Bluetooth stream is active on this adapter — some Windows Bluetooth radios allow only 1 active A2DP audio stream at a time. Click Enable Audio Stream, or use a second USB Bluetooth adapter / wired + Bluetooth together.",
-                    ACCENT_AMBER,
-                );
-                ui.add_space(5.0);
-            }
-
-            if let Some(first_dis) = self.disconnected_saved_bt_names.first() {
-                let msg = if self.disconnected_saved_bt_names.len() == 1 {
-                    format!("Saved Bluetooth speaker \"{first_dis}\" is currently disconnected.")
-                } else {
-                    format!(
-                        "{} saved Bluetooth speakers are currently disconnected (including \"{}\").",
-                        self.disconnected_saved_bt_names.len(),
-                        first_dis
-                    )
-                };
-                notice_pill(ui, &msg, ACCENT_AMBER);
-                ui.add_space(5.0);
-            }
             if !self.bt_message.is_empty() {
                 let msg_col = if self.bt_status == ScanStatus::NotSupported {
                     STATUS_RED
@@ -1891,212 +2191,219 @@ impl DeviceSetupState {
             if self.bt_devices.is_empty() {
                 let box_msg = match self.bt_status {
                     ScanStatus::Scanning => {
-                        "Looking for paired and nearby Bluetooth speakers..."
+                        "Checking connected Bluetooth speakers..."
                     }
                     ScanStatus::NotSupported => {
                         "Bluetooth seems to be turned off or unavailable. Turn on Bluetooth in Windows Settings and retry."
                     }
                     _ => {
-                        "No Bluetooth speakers detected yet. Power on your speaker and click \"Scan Bluetooth Device\"."
+                        "No Bluetooth speakers connected right now. Connect your Bluetooth speaker in Windows and click \"Scan Bluetooth Device\"."
                     }
                 };
                 empty_state_box(ui, box_msg);
             } else {
-                let conflicts = detect_role_conflicts(
-                    self.selected_picks
-                        .iter()
-                        .filter(|p| !p.device_id.is_empty()),
-                );
-                let list_h = (ui.available_height() - 6.0).max(88.0);
                 let bt_snapshot = self.bt_devices.clone();
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), list_h),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("bt_dev_scroll")
-                            .auto_shrink([false, false])
-                            .max_height(list_h)
-                            .show(ui, |ui| {
-                                ui.add_space(2.0);
-                                let mut toggle_target: Option<BluetoothDeviceEntry> = None;
-                                let mut enable_target: Option<BluetoothDeviceEntry> = None;
-                                let mut do_recheck = false;
-                                let mut do_open_sound = false;
-                                let mut toggle_diag_name: Option<String> = None;
+                let reduced = self.reduced_motion;
+                let mut render_bt_list = |ui: &mut Ui| {
+                    Frame::none()
+                        .inner_margin(Margin {
+                            left: 2.0,
+                            right: 10.0,
+                            top: 6.0,
+                            bottom: 20.0,
+                        })
+                        .show(ui, |ui| {
+                            let mut toggle_target: Option<BluetoothDeviceEntry> = None;
+                            let mut enable_target: Option<BluetoothDeviceEntry> = None;
+                            let mut do_recheck = false;
+                            let mut do_open_sound = false;
+                            let mut toggle_diag_name: Option<String> = None;
 
-                                for dev in &bt_snapshot {
-                                    let pick_idx = self.find_bt_pick_idx(dev);
-                                    let selected = pick_idx.is_some();
-                                    let audio_ready = dev.endpoint_id.is_some();
-                                    let current_role = pick_idx
-                                        .map(|i| self.selected_picks[i].role)
-                                        .unwrap_or(SpeakerRole::RearLeft);
-                                    let role_conflicted = selected
-                                        && audio_ready
-                                        && conflicts.iter().any(|(r, _)| *r == current_role);
-                                    let is_testing = selected
-                                        && dev.endpoint_id.as_ref().map_or(false, |ep| {
-                                            !self.testing_device_id.is_empty()
-                                                && ep.eq_ignore_ascii_case(&self.testing_device_id)
-                                        });
+                            for dev in &bt_snapshot {
+                                let pick_idx = self.find_bt_pick_idx(dev);
+                                let selected = pick_idx.is_some();
+                                let audio_ready = dev.endpoint_id.is_some();
+                                let current_role = pick_idx
+                                    .map(|i| self.selected_picks[i].role)
+                                    .unwrap_or(SpeakerRole::RearLeft);
+                                let is_testing = selected
+                                    && dev.endpoint_id.as_ref().map_or(false, |ep| {
+                                        !self.testing_device_id.is_empty()
+                                            && ep.eq_ignore_ascii_case(&self.testing_device_id)
+                                    });
 
-                                    let prof_tag = if dev.diag_profile.is_empty() {
-                                        "Audio"
+                                let dev_blocked_by_adapter = dev.endpoint_id.as_ref().map_or(false, |ep| {
+                                    blocked_bt_ids.iter().any(|b| b.eq_ignore_ascii_case(ep))
+                                }) || (adapter_limit_warn
+                                    && (runtime_warning.contains(&dev.name)
+                                        || (!dev.diag_endpoint_name.is_empty()
+                                            && runtime_warning.contains(&dev.diag_endpoint_name))));
+                                let prof_tag = if dev.diag_profile.is_empty() {
+                                    "Audio"
+                                } else {
+                                    dev.diag_profile.as_str()
+                                };
+                                let (state_text, chip, badge_tone, accent, standby_note) = if dev_blocked_by_adapter {
+                                    (
+                                        "Blocked by Bluetooth Adapter Limit".to_string(),
+                                        "Adapter Limit",
+                                        BadgeTone::Amber,
+                                        ACCENT_AMBER,
+                                        Some("Your Bluetooth adapter only allows 1 active audio stream right now — connect a second USB Bluetooth adapter or enable Dual Audio / LE Audio in Windows to play both together."),
+                                    )
+                                } else if audio_ready {
+                                    let sub = if settings.show_technical_details {
+                                        format!("Audio Ready · {prof_tag} · {}", dev.source)
                                     } else {
-                                        dev.diag_profile.as_str()
+                                        format!("Audio Ready · {prof_tag}")
                                     };
-                                    let (state_text, chip, badge_tone, accent, standby_note) = if audio_ready {
-                                        let sub = if settings.show_technical_details {
-                                            format!("Audio Ready · {prof_tag} · {}", dev.source)
-                                        } else {
-                                            format!("Audio Ready · {prof_tag}")
-                                        };
-                                        (sub, "Audio Ready", BadgeTone::Cyan, ACCENT_CYAN, None)
-                                    } else if dev.connected {
-                                        let note = if dev.diag_state == "Disabled" {
-                                            "Audio endpoint exists in Windows but is Disabled. Click Enable Audio Stream or Open Sound Settings."
-                                        } else {
-                                            "Connected at Bluetooth level, but Windows A2DP audio stream has not started."
-                                        };
-                                        (
-                                            "Connected — No A2DP Audio".to_string(),
-                                            "No A2DP",
-                                            BadgeTone::Amber,
-                                            ACCENT_AMBER,
-                                            Some(note),
-                                        )
-                                    } else if dev.paired {
-                                        (
-                                            "Paired (Offline)".to_string(),
-                                            "Offline",
-                                            BadgeTone::Slate,
-                                            TEAL_SUBTLE,
-                                            Some("Paired standby speaker — power on and connect when ready."),
-                                        )
+                                    (sub, "Audio Ready", BadgeTone::Cyan, ACCENT_CYAN, None)
+                                } else {
+                                    let note = if active_bt_count >= 1 && self.bt_radio_count <= 1 {
+                                        "Another Bluetooth audio stream is already active on this adapter — click Enable Audio Stream to switch, or use Dual Audio / a second USB Bluetooth adapter."
+                                    } else if dev.diag_state == "Disabled" {
+                                        "Audio endpoint exists in Windows but is Disabled. Click Enable Audio Stream or Open Sound Settings."
                                     } else {
-                                        (
-                                            "Nearby (Unpaired)".to_string(),
-                                            "Nearby",
-                                            BadgeTone::Slate,
-                                            TEAL_SUBTLE,
-                                            Some("Nearby Bluetooth device — pair in Windows Settings first."),
-                                        )
+                                        "Connected at Bluetooth level, but Windows A2DP stereo stream is inactive (Hands-Free alone cannot play high-quality audio)."
                                     };
+                                    (
+                                        "Connected — No A2DP Audio".to_string(),
+                                        "No A2DP",
+                                        BadgeTone::Amber,
+                                        ACCENT_AMBER,
+                                        Some(note),
+                                    )
+                                };
 
-                                    let diag_expanded = self
-                                        .expanded_bt_diag
-                                        .iter()
-                                        .any(|n| n.eq_ignore_ascii_case(&dev.name));
-                                    let diag_summary = format_bt_diag_summary(dev);
+                                let diag_expanded = self
+                                    .expanded_bt_diag
+                                    .iter()
+                                    .any(|n| n.eq_ignore_ascii_case(&dev.name));
+                                let diag_summary = format_bt_diag_summary(dev);
 
-                                    let recovery_actions = if dev.connected && !audio_ready {
-                                        Some(BtRecoveryResult::default())
-                                    } else {
-                                        None
-                                    };
-                                    let mut rec_out = recovery_actions;
-                                    let mut diag_toggled = false;
-                                    let mut edit_role = current_role;
-                                    let mut role_changed = false;
-                                    let mut test_clicked = false;
-                                    let is_enabling_this = enabling
-                                        && self.bt_enabling_name.eq_ignore_ascii_case(&dev.name);
+                                let recovery_actions = if dev.connected && !audio_ready {
+                                    Some(BtRecoveryResult {
+                                        show_enable: true,
+                                        ..Default::default()
+                                    })
+                                } else if dev_blocked_by_adapter {
+                                    Some(BtRecoveryResult {
+                                        show_enable: false,
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    None
+                                };
+                                let mut rec_out = recovery_actions;
+                                let mut diag_toggled = false;
+                                let mut test_clicked = false;
+                                let bt_ep_str = dev.endpoint_id.as_deref().unwrap_or("");
+                                let mut dev_gain = self.default_gain_for_role(settings, bt_ep_str, current_role);
+                                let mut gain_changed = false;
+                                let is_enabling_this = enabling
+                                    && self.bt_enabling_name.eq_ignore_ascii_case(&dev.name);
 
-                                    let row_clicked = studio_multi_device_row(
-                                        ui,
-                                        &format!("brow_{}", dev.name),
-                                        &dev.name,
-                                        &state_text,
-                                        chip,
-                                        badge_tone,
-                                        selected,
-                                        audio_ready,
-                                        is_testing,
-                                        role_conflicted,
-                                        standby_note,
-                                        Some((diag_expanded, diag_summary.as_str(), &mut diag_toggled)),
-                                        is_enabling_this,
-                                        rec_out.as_mut(),
-                                        &mut edit_role,
-                                        &mut role_changed,
-                                        &mut test_clicked,
-                                        accent,
-                                        time_s,
-                                        self.reduced_motion,
-                                    );
-                                    if row_clicked {
-                                        toggle_target = Some(dev.clone());
+                                let row_clicked = studio_multi_device_row(
+                                    ui,
+                                    &format!("brow_{}", dev.name),
+                                    &dev.name,
+                                    &state_text,
+                                    chip,
+                                    badge_tone,
+                                    selected,
+                                    audio_ready && !dev_blocked_by_adapter,
+                                    is_testing,
+                                    standby_note,
+                                    Some((diag_expanded, diag_summary.as_str(), &mut diag_toggled)),
+                                    is_enabling_this,
+                                    rec_out.as_mut(),
+                                    Some((&mut dev_gain, &mut gain_changed)),
+                                    &mut test_clicked,
+                                    accent,
+                                    time_s,
+                                    reduced,
+                                );
+                                if row_clicked {
+                                    toggle_target = Some(dev.clone());
+                                }
+                                if diag_toggled {
+                                    toggle_diag_name = Some(dev.name.clone());
+                                }
+                                if let Some(rec) = rec_out {
+                                    if rec.enable_clicked && !enabling {
+                                        enable_target = Some(dev.clone());
                                     }
-                                    if diag_toggled {
-                                        toggle_diag_name = Some(dev.name.clone());
+                                    if rec.recheck_clicked {
+                                        do_recheck = true;
                                     }
-                                    if let Some(rec) = rec_out {
-                                        if rec.enable_clicked && !enabling {
-                                            enable_target = Some(dev.clone());
-                                        }
-                                        if rec.recheck_clicked {
-                                            do_recheck = true;
-                                        }
-                                        if rec.sound_settings_clicked {
-                                            do_open_sound = true;
-                                        }
+                                    if rec.sound_settings_clicked {
+                                        do_open_sound = true;
                                     }
-                                    if let Some(i) = pick_idx {
-                                        if role_changed {
-                                            self.selected_picks[i].role = edit_role;
-                                        }
-                                        if test_clicked {
-                                            if let Some(ref ep_id) = dev.endpoint_id {
-                                                if is_testing {
-                                                    self.testing_device_id.clear();
-                                                    self.testing_until = None;
-                                                    out_action = Some(SetupAction::StopTone);
-                                                } else {
-                                                    self.testing_device_id = ep_id.clone();
-                                                    self.testing_until = Some(
-                                                        Instant::now() + Duration::from_millis(2200),
-                                                    );
-                                                    out_action = Some(SetupAction::PlayDeviceTone(
-                                                        ep_id.clone(),
-                                                        edit_role,
-                                                    ));
-                                                }
+                                }
+                                if pick_idx.is_some() {
+                                    if gain_changed && !bt_ep_str.is_empty() {
+                                        self.set_device_gain_db(bt_ep_str, dev_gain);
+                                    }
+                                    if test_clicked {
+                                        if let Some(ref ep_id) = dev.endpoint_id {
+                                            if is_testing {
+                                                self.testing_device_id.clear();
+                                                self.testing_until = None;
+                                                out_action = Some(SetupAction::StopTone);
+                                            } else {
+                                                self.testing_device_id = ep_id.clone();
+                                                self.testing_until = Some(
+                                                    Instant::now() + Duration::from_millis(2200),
+                                                );
+                                                out_action = Some(SetupAction::PlayDeviceTone(
+                                                    ep_id.clone(),
+                                                    current_role,
+                                                ));
                                             }
                                         }
                                     }
-                                    ui.add_space(7.0);
                                 }
+                                ui.add_space(7.0);
+                            }
 
-                                if let Some(name) = toggle_diag_name {
-                                    if let Some(pos) = self
-                                        .expanded_bt_diag
-                                        .iter()
-                                        .position(|n| n.eq_ignore_ascii_case(&name))
-                                    {
-                                        self.expanded_bt_diag.remove(pos);
-                                    } else {
-                                        self.expanded_bt_diag.push(name);
-                                    }
+                            if let Some(name) = toggle_diag_name {
+                                if let Some(pos) = self
+                                    .expanded_bt_diag
+                                    .iter()
+                                    .position(|n| n.eq_ignore_ascii_case(&name))
+                                {
+                                    self.expanded_bt_diag.remove(pos);
+                                } else {
+                                    self.expanded_bt_diag.push(name);
                                 }
-                                if let Some(dev) = enable_target {
-                                    self.start_enable_bt_audio(&dev);
+                            }
+                            if let Some(dev) = enable_target {
+                                self.start_enable_bt_audio(&dev);
+                            }
+                            if do_recheck {
+                                self.recheck_bt_endpoints(settings);
+                            }
+                            if do_open_sound {
+                                open_windows_sound_settings();
+                            }
+                            if let Some(bt) = toggle_target {
+                                if let Some(act) = self.toggle_bt_device(&bt) {
+                                    out_action = Some(act);
                                 }
-                                if do_recheck {
-                                    self.recheck_bt_endpoints(settings);
-                                }
-                                if do_open_sound {
-                                    open_windows_sound_settings();
-                                }
-                                if let Some(bt) = toggle_target {
-                                    if let Some(act) = self.toggle_bt_device(&bt) {
-                                        out_action = Some(act);
-                                    }
-                                }
-                                ui.add_space(10.0);
-                            });
-                    },
-                );
+                            }
+                        });
+                };
+
+                if inner_scroll {
+                    let list_h = (ui.available_height() - 4.0).max(96.0);
+                    ScrollArea::vertical()
+                        .id_salt("bt_dev_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(list_h)
+                        .show(ui, render_bt_list);
+                } else {
+                    render_bt_list(ui);
+                }
             }
         });
 
@@ -2112,9 +2419,11 @@ impl DeviceSetupState {
         settings: &AppSettings,
     ) -> Option<SetupAction> {
         let mut act = None;
-        let picks = self.build_configured_picks();
-        let preview_rows = estimate_picks_alignment(settings, &self.cached_audio_devices, &picks);
-        let conflicts = detect_role_conflicts(picks.iter().filter(|p| !p.device_id.is_empty()));
+        let picks = self.build_review_picks();
+        let preview_rows: Vec<_> = estimate_picks_alignment(settings, &self.cached_audio_devices, &picks)
+            .into_iter()
+            .filter(|r| r.online)
+            .collect();
 
         Frame::none()
             .fill(Color32::from_rgb(20, 32, 42))
@@ -2123,40 +2432,35 @@ impl DeviceSetupState {
             .rounding(Rounding::same(12.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("Review Synchronized Speaker Setup")
+                            RichText::new("Review Active Speaker Setup")
                                 .size(13.5)
                                 .strong()
                                 .color(ACCENT_CYAN),
                         );
-                        let ready_cnt = picks.iter().filter(|p| !p.device_id.is_empty()).count();
-                        let standby_cnt = picks.len().saturating_sub(ready_cnt);
-                        let sub = if standby_cnt > 0 {
-                            format!(
-                                "{ready_cnt} active speaker(s) synchronized from a shared clock · {standby_cnt} saved on standby"
-                            )
-                        } else if ready_cnt > 0 {
-                            format!("{ready_cnt} active speaker(s) synchronized from a shared master clock")
+                        let ready_cnt = preview_rows.len();
+                        let sub = if ready_cnt > 0 {
+                            format!("{ready_cnt} available speaker(s) synchronized from a shared master clock · adjust roles anytime in Speakers & Sync")
                         } else {
-                            "Built-in PC speakers will be used until an external device is connected".to_string()
+                            "Built-in PC speakers remain active until an external speaker is selected".to_string()
                         };
                         ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_save_button(ui, "Save & Continue", true) {
+                        if primary_save_button(ui, "Save & Test Sync", true) {
                             self.show_review_card = false;
-                            act = Some(SetupAction::SaveAndContinue);
+                            act = Some(SetupAction::SaveAndGoToTestSync);
                         }
                         ui.add_space(6.0);
                         if micro_button(
                             ui,
                             "review_edit_btn",
-                            "Adjust Roles",
+                            "Adjust Devices",
                             false,
                             TEXT_PRIMARY,
-                            "Return to device cards to adjust speaker selections or roles",
+                            "Return to device cards to select or test devices",
                         ) {
                             self.show_review_card = false;
                         }
@@ -2177,27 +2481,13 @@ impl DeviceSetupState {
                     });
                 });
 
-                if !conflicts.is_empty() {
-                    ui.add_space(6.0);
-                    let desc = conflicts
-                        .iter()
-                        .map(|(r, c)| format!("{} ({c}x)", r.label()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    notice_pill(
-                        ui,
-                        &format!("Notice: Multiple active speakers share role {desc}. You can click Adjust Roles to separate them or use Mirror All."),
-                        ACCENT_AMBER,
-                    );
-                }
-
                 ui.add_space(8.0);
                 if preview_rows.is_empty() {
                     empty_state_box(ui, "No external wired or Bluetooth speakers selected — built-in speakers remain available.");
                 } else {
                     ScrollArea::vertical()
                         .id_salt("review_picks_scroll")
-                        .max_height(88.0)
+                        .max_height(110.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for row in &preview_rows {
@@ -2213,28 +2503,20 @@ impl DeviceSetupState {
                                                 RichText::new(&row.device_name)
                                                     .size(12.0)
                                                     .strong()
-                                                    .color(if row.online { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                                    .color(TEXT_PRIMARY),
                                             );
-                                            summary_chip(
-                                                ui,
-                                                "Role",
-                                                row.role.label(),
-                                                if row.online { ACCENT_CYAN } else { TEXT_MUTED },
-                                            );
-                                            let st_txt = if row.online {
-                                                if row.is_bluetooth { "Bluetooth · Audio Ready" } else { "Wired · Audio Ready" }
+                                            let st_txt = if row.is_bluetooth {
+                                                "Bluetooth · Audio Ready"
                                             } else {
-                                                "Standby · Connect for audio output"
+                                                "Wired / Built-in · Audio Ready"
                                             };
                                             ui.label(
                                                 RichText::new(st_txt)
                                                     .size(11.0)
-                                                    .color(if row.online { TEAL_SUBTLE } else { ACCENT_AMBER }),
+                                                    .color(TEAL_SUBTLE),
                                             );
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                let delay_txt = if !row.online {
-                                                    "Waiting to connect".to_string()
-                                                } else if row.applied_delay_ms <= 0.1 {
+                                                let delay_txt = if row.applied_delay_ms <= 0.1 {
                                                     format!("~{:.1} ms path · Reference", row.path_latency_ms)
                                                 } else {
                                                     format!(
@@ -2263,50 +2545,11 @@ impl DeviceSetupState {
         let mut out_action = None;
         studio_elevated_frame(false, false, 0.0).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let sys_label = if self.laptop.manufacturer.is_empty() {
-                    format!("{} ({})", self.laptop.os_name, self.laptop.architecture)
-                } else {
-                    format!(
-                        "{} · {} ({})",
-                        self.laptop.manufacturer, self.laptop.os_name, self.laptop.architecture
-                    )
-                };
-
-                let chips_w = (ui.available_width() - 290.0).max(260.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(chips_w, 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            summary_chip(ui, "System", &sys_label, TEAL_SUBTLE);
-                            let picks = self.build_configured_picks();
-                            if picks.is_empty() {
-                                summary_chip(ui, "Speakers", "None selected yet", TEXT_MUTED);
-                            } else {
-                                for pick in &picks {
-                                    let ready = !pick.device_id.is_empty();
-                                    let tag = if ready {
-                                        pick.role.short_label().to_string()
-                                    } else {
-                                        format!("{} Standby", pick.role.short_label())
-                                    };
-                                    summary_chip(
-                                        ui,
-                                        &tag,
-                                        &pick.device_name,
-                                        if ready { ACCENT_CYAN } else { ACCENT_AMBER },
-                                    );
-                                }
-                            }
-                        });
-                    },
-                );
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = self.can_save();
                     ui.add_enabled_ui(ready, |ui| {
                         let btn_lbl = if self.show_review_card {
-                            "Approve & Continue"
+                            "Approve & Open Mixer"
                         } else {
                             "Save & Continue"
                         };
@@ -2316,10 +2559,23 @@ impl DeviceSetupState {
                                 out_action = Some(SetupAction::SaveAndContinue);
                             } else {
                                 self.show_review_card = true;
-                                self.show_live_feed = true;
                             }
                         }
                     });
+                    if ready {
+                        ui.add_space(4.0);
+                        if micro_button(
+                            ui,
+                            "next_test_sync_btn",
+                            "Save & Test Sync",
+                            false,
+                            ACCENT_CYAN,
+                            "Save configuration and open Test & Sync Audio",
+                        ) {
+                            self.show_review_card = false;
+                            out_action = Some(SetupAction::SaveAndGoToTestSync);
+                        }
+                    }
                     if self.allow_cancel {
                         ui.add_space(6.0);
                         let (sep_r, _) =
@@ -2432,45 +2688,6 @@ fn studio_elevated_frame(scanning: bool, tone_active: bool, glow_t: f32) -> Fram
         })
 }
 
-fn feed_step_pill(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    done: bool,
-    time_s: f32,
-    reduced_motion: bool,
-) {
-    let col = if active {
-        let pulse = if reduced_motion {
-            1.0
-        } else {
-            0.65 + 0.35 * (time_s * 6.0).sin()
-        };
-        ACCENT_AMBER.linear_multiply(pulse)
-    } else if done {
-        ACCENT_CYAN
-    } else {
-        TEXT_MUTED
-    };
-    Frame::none()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0_f32, col.linear_multiply(0.55)))
-        .inner_margin(Margin::symmetric(9.0, 4.0))
-        .rounding(Rounding::same(99.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dr, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-                ui.painter().circle_filled(dr.center(), 3.0_f32, col);
-                ui.label(RichText::new(label).size(11.0).color(col));
-            });
-        });
-}
-
-fn feed_arrow(ui: &mut Ui) {
-    ui.label(RichText::new("->").size(11.0).color(TEXT_DIM));
-}
-
 fn paint_card_shimmer(p: &egui::Painter, rect: Rect, time_s: f32) {
     let phase = (time_s * 1.15) % 1.4 - 0.2;
     let band_w = rect.width() * 0.36;
@@ -2488,7 +2705,7 @@ fn paint_card_shimmer(p: &egui::Painter, rect: Rect, time_s: f32) {
         clipped.rect_filled(
             strip,
             Rounding::ZERO,
-            Color32::from_rgba_unmultiplied(34, 211, 238, alpha),
+            Color32::from_rgba_unmultiplied(147, 204, 255, alpha),
         );
     }
 }
@@ -2502,14 +2719,19 @@ fn card_header_animated(
     glow_t: f32,
     reduced_motion: bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(15.5)
-                .strong()
-                .color(TEXT_PRIMARY),
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.add(
+            Label::new(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap(),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             let base_col = status.color();
             let pulse = if status == ScanStatus::Scanning && !reduced_motion {
                 0.55 + 0.45 * (time_s * 6.0).sin()
@@ -2527,14 +2749,14 @@ fn card_header_animated(
                         pill_col.linear_multiply(0.75)
                     },
                 ))
-                .inner_margin(Margin::symmetric(9.0, 3.5))
+                .inner_margin(Margin::symmetric(8.0, 3.0))
                 .rounding(Rounding::same(99.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let (dr, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
                         ui.painter().circle_filled(dr.center(), 3.2_f32, pill_col);
-                        ui.label(RichText::new(status.label()).size(11.0).strong().color(pill_col));
+                        ui.label(RichText::new(status.label()).size(10.8).strong().color(pill_col));
                     });
                 });
 
@@ -2547,7 +2769,6 @@ fn card_header_animated(
             }
 
             if let Some(cnt) = selected_count {
-                ui.add_space(5.0);
                 let sel_col = if cnt > 0 { ACCENT_CYAN } else { TEXT_MUTED };
                 let sel_bg = if cnt > 0 {
                     Color32::from_rgba_unmultiplied(34, 211, 238, 22)
@@ -2557,12 +2778,12 @@ fn card_header_animated(
                 Frame::none()
                     .fill(sel_bg)
                     .stroke(Stroke::new(1.0_f32, sel_col.linear_multiply(0.65)))
-                    .inner_margin(Margin::symmetric(8.0, 3.5))
+                    .inner_margin(Margin::symmetric(8.0, 3.0))
                     .rounding(Rounding::same(99.0))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("{cnt} selected"))
-                                .size(10.8)
+                                .size(10.6)
                                 .strong()
                                 .color(sel_col),
                         );
@@ -2570,6 +2791,34 @@ fn card_header_animated(
             }
         });
     });
+}
+
+fn setup_toggle_switch(
+    ui: &mut Ui,
+    id_salt: &str,
+    on: bool,
+    accent: Color32,
+    tooltip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new(id_salt), on, 0.14);
+    let track_col = lerp_color(Color32::from_rgb(45, 54, 68), accent, t);
+    ui.painter()
+        .rect_filled(rect, Rounding::same(10.0), track_col);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(10.0),
+        Stroke::new(1.0_f32, lerp_color(CARD_BORDER_CRISP, accent, t)),
+    );
+    let knob_x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), 7.2, BG_APP);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let clicked = resp.clicked();
+    dark_tooltip(resp, tooltip);
+    clicked
 }
 
 fn refresh_action_button(
@@ -2879,21 +3128,6 @@ fn notice_pill(ui: &mut Ui, msg: &str, accent: Color32) {
         });
 }
 
-fn summary_chip(ui: &mut Ui, key: &str, val: &str, accent: Color32) {
-    Frame::none()
-        .fill(ROW_BG_IDLE)
-        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-        .inner_margin(Margin::symmetric(9.0, 4.5))
-        .rounding(Rounding::same(7.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(format!("{key}:")).size(11.0).color(TEXT_DIM));
-                ui.label(RichText::new(val).size(11.5).strong().color(accent));
-            });
-        });
-}
-
 fn empty_state_box(ui: &mut Ui, msg: &str) {
     Frame::none()
         .fill(ROW_BG_IDLE)
@@ -2910,11 +3144,13 @@ fn empty_state_box(ui: &mut Ui, msg: &str) {
 enum BadgeTone {
     Cyan,
     Amber,
+    #[allow(dead_code)]
     Slate,
 }
 
 #[derive(Default)]
 struct BtRecoveryResult {
+    show_enable: bool,
     enable_clicked: bool,
     recheck_clicked: bool,
     sound_settings_clicked: bool,
@@ -2987,13 +3223,11 @@ fn studio_multi_device_row(
     selected: bool,
     audio_ready: bool,
     playing_tone: bool,
-    role_conflicted: bool,
     standby_note: Option<&str>,
     diag_opt: Option<(bool, &str, &mut bool)>,
     enabling_stream: bool,
     recovery_opt: Option<&mut BtRecoveryResult>,
-    role: &mut SpeakerRole,
-    role_changed: &mut bool,
+    gain_opt: Option<(&mut f64, &mut bool)>,
     test_clicked: &mut bool,
     accent: Color32,
     time_s: f32,
@@ -3019,19 +3253,19 @@ fn studio_multi_device_row(
 
     let (badge_bg, badge_border, badge_text) = match badge_tone {
         BadgeTone::Cyan => (
-            Color32::from_rgb(16, 43, 53),
-            Color32::from_rgb(34, 211, 238),
-            Color32::from_rgb(125, 243, 252),
+            Color32::from_rgb(16, 42, 34),
+            STATUS_SUCCESS,
+            Color32::from_rgb(167, 243, 208),
         ),
         BadgeTone::Amber => (
-            Color32::from_rgb(56, 37, 16),
-            Color32::from_rgb(245, 158, 11),
-            Color32::from_rgb(252, 211, 77),
+            Color32::from_rgb(60, 34, 10),
+            ACCENT_AMBER,
+            Color32::from_rgb(254, 215, 170),
         ),
         BadgeTone::Slate => (
-            Color32::from_rgb(38, 46, 61),
-            Color32::from_rgb(100, 116, 139),
-            Color32::from_rgb(226, 232, 240),
+            BG_WELL,
+            BORDER_LINE,
+            TEXT_MUTED,
         ),
     };
 
@@ -3042,9 +3276,9 @@ fn studio_multi_device_row(
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .rounding(Rounding::same(10.0))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width((ui.available_width() - 2.0).max(160.0));
             let hdr_resp = ui.horizontal(|ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width((ui.available_width() - 2.0).max(140.0));
                 let (rr, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
                 if playing_tone && !reduced_motion {
                     let wave = (time_s * 3.0).fract();
@@ -3075,7 +3309,7 @@ fn studio_multi_device_row(
                 );
                 if sel_t > 0.25 {
                     let c = box_rect.center();
-                    let ck_col = BG_APP.linear_multiply(sel_t);
+                    let ck_col = ON_PRIMARY.linear_multiply(sel_t);
                     ui.painter().line_segment(
                         [Pos2::new(c.x - 3.6, c.y + 0.3), Pos2::new(c.x - 1.0, c.y + 3.0)],
                         Stroke::new(1.9_f32, ck_col),
@@ -3091,9 +3325,9 @@ fn studio_multi_device_row(
                     ui.spacing_mut().item_spacing.y = 1.5;
                     ui.add(Label::new(RichText::new(name).size(12.2).strong().color(TEXT_PRIMARY)).wrap());
                     let sub_col = match badge_tone {
-                        BadgeTone::Cyan => Color32::from_rgb(165, 228, 240),
-                        BadgeTone::Amber => Color32::from_rgb(252, 203, 98),
-                        BadgeTone::Slate => Color32::from_rgb(186, 198, 214),
+                        BadgeTone::Cyan => STATUS_SUCCESS,
+                        BadgeTone::Amber => ACCENT_AMBER,
+                        BadgeTone::Slate => TEXT_MUTED,
                     };
                     ui.add(Label::new(RichText::new(subtitle).size(10.8).color(sub_col)).wrap());
                 });
@@ -3121,33 +3355,27 @@ fn studio_multi_device_row(
                 if audio_ready {
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
-                        ui.label(RichText::new("Role").size(10.8).color(TEXT_MUTED));
-                        let role_before = *role;
-                        dark_combo_scope(ui, |ui| {
-                            ComboBox::from_id_salt((id_salt, "role_combo"))
-                                .width(134.0)
-                                .selected_text(
-                                    RichText::new(role.label())
-                                        .size(11.2)
-                                        .color(if role_conflicted { ACCENT_AMBER } else { ACCENT_CYAN }),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for r in SpeakerRole::ALL {
-                                        if dark_select_item(ui, *role == r, r.label()) {
-                                            *role = r;
-                                        }
-                                    }
-                                });
-                        });
-                        if *role != role_before {
-                            *role_changed = true;
-                        }
-
-                        if role_conflicted {
+                        if let Some((gain_db, g_changed)) = gain_opt {
+                            ui.label(RichText::new("Volume").size(10.5).color(TEXT_MUTED));
+                            let mut gdb = *gain_db as f32;
+                            ui.scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.bg_fill = BG_CONTROL;
+                                ui.visuals_mut().widgets.hovered.bg_fill = ROW_BG_HOVER;
+                                ui.visuals_mut().selection.bg_fill = accent;
+                                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).clamp(64.0, 150.0);
+                                let sl = ui.add(
+                                    egui::Slider::new(&mut gdb, -24.0..=12.0).show_value(false),
+                                );
+                                if sl.changed() {
+                                    *gain_db = gdb as f64;
+                                    *g_changed = true;
+                                }
+                            });
                             ui.label(
-                                RichText::new("Shared role")
+                                RichText::new(format!("{:+.1} dB", *gain_db))
                                     .size(10.2)
-                                    .color(ACCENT_AMBER),
+                                    .family(FontFamily::Monospace)
+                                    .color(TEXT_MUTED),
                             );
                         }
 
@@ -3172,17 +3400,29 @@ fn studio_multi_device_row(
                 }
             }
 
+            if audio_ready && standby_note.is_some() && recovery_opt.is_some() {
+                if let Some(note) = standby_note {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.add(Label::new(RichText::new(note).size(10.6).color(ACCENT_AMBER)).wrap());
+                    });
+                }
+            }
+
             if let Some(rec) = recovery_opt {
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(20.0);
-                    let en_lbl = if enabling_stream {
-                        "Enabling..."
-                    } else {
-                        "Enable Audio Stream"
-                    };
-                    if compact_inline_btn(ui, &format!("{id_salt}_en_bt"), en_lbl, ACCENT_CYAN) {
-                        rec.enable_clicked = true;
+                    if rec.show_enable {
+                        let en_lbl = if enabling_stream {
+                            "Enabling..."
+                        } else {
+                            "Enable Audio Stream"
+                        };
+                        if compact_inline_btn(ui, &format!("{id_salt}_en_bt"), en_lbl, ACCENT_CYAN) {
+                            rec.enable_clicked = true;
+                        }
                     }
                     if compact_inline_btn(ui, &format!("{id_salt}_rechk"), "Recheck", TEAL_SUBTLE) {
                         rec.recheck_clicked = true;
@@ -3434,6 +3674,35 @@ fn read_hklm_string(subkey: &str, value_name: &str) -> String {
     }
 }
 
+pub fn detect_builtin_laptop_speaker(devices: &[AudioDeviceInfo]) -> Option<BuiltinLaptopSpeaker> {
+    let best = devices
+        .iter()
+        .filter(|d| {
+            d.flow == "render"
+                && d.is_active()
+                && !d.is_bluetooth
+                && !is_virtual_audio_name(&d.name.to_ascii_lowercase())
+                && classify_wired_kind(d).is_none()
+        })
+        .max_by_key(|d| {
+            let low = d.name.to_ascii_lowercase();
+            let lap_score = if d.is_laptop_hint {
+                2u8
+            } else if low.contains("speaker") || low.contains("internal") || low.contains("realtek") {
+                1u8
+            } else {
+                0u8
+            };
+            (lap_score, d.is_default as u8)
+        })
+        .filter(|d| d.is_laptop_hint || d.name.to_ascii_lowercase().contains("speaker"))?;
+
+    Some(BuiltinLaptopSpeaker {
+        device_id: best.id.clone(),
+        name: best.name.clone(),
+    })
+}
+
 #[cfg(test)]
 pub fn filter_wired_outputs(
     devices: &[AudioDeviceInfo],
@@ -3662,12 +3931,36 @@ pub fn apply_wasapi_match(bt: &mut BluetoothDeviceEntry, endpoints: &[AudioDevic
         bt.container_id = best.container_id.clone();
     }
 
-    if best.is_active() {
+    if best.is_active() && !is_hfp_endpoint(best) {
         bt.endpoint_id = Some(best.id.clone());
         bt.connected = true;
     } else {
         bt.endpoint_id = None;
+        if best.is_active() && is_hfp_endpoint(best) {
+            bt.connected = true;
+            if !hfp_only_while_a2dp_inactive {
+                bt.diag_profile = "HFP Hands-Free (A2DP needed)".to_string();
+            }
+            bt.diag_state = "A2DP Inactive / HFP Only".to_string();
+        }
     }
+}
+
+fn bt_identity_match(
+    name_a: &str,
+    mac_a: &str,
+    cid_a: &str,
+    name_b: &str,
+    mac_b: &str,
+    cid_b: &str,
+) -> bool {
+    if !cid_a.is_empty() && !cid_b.is_empty() {
+        return cid_a.eq_ignore_ascii_case(cid_b);
+    }
+    if !mac_a.is_empty() && !mac_b.is_empty() {
+        return mac_a.eq_ignore_ascii_case(mac_b);
+    }
+    names_match(name_a, name_b)
 }
 
 fn lookup_bt_container_id(mac_hex: &str) -> String {
@@ -3749,6 +4042,15 @@ pub fn filter_bluetooth_audio_outputs(devices: &[AudioDeviceInfo]) -> Vec<Blueto
             continue;
         }
         let already = grouped.iter().any(|g| {
+            let distinct_hw = (!g.container_id.is_empty()
+                && !d.container_id.is_empty()
+                && !g.container_id.eq_ignore_ascii_case(&d.container_id))
+                || (!g.mac_address.is_empty()
+                    && !d.bt_mac.is_empty()
+                    && !g.mac_address.eq_ignore_ascii_case(&d.bt_mac));
+            if distinct_hw {
+                return false;
+            }
             (!g.container_id.is_empty()
                 && !d.container_id.is_empty()
                 && g.container_id.eq_ignore_ascii_case(&d.container_id))
@@ -3906,22 +4208,24 @@ fn scan_windows_bt_radios_with_endpoints(
 
         for audio in bt_audio {
             let already = found.iter().any(|e| {
-                (!e.container_id.is_empty()
-                    && !audio.container_id.is_empty()
-                    && e.container_id.eq_ignore_ascii_case(&audio.container_id))
-                    || (!e.mac_address.is_empty()
-                        && !audio.mac_address.is_empty()
-                        && e.mac_address.eq_ignore_ascii_case(&audio.mac_address))
-                    || names_match(&e.name, &audio.name)
+                bt_identity_match(
+                    &e.name,
+                    &e.mac_address,
+                    &e.container_id,
+                    &audio.name,
+                    &audio.mac_address,
+                    &audio.container_id,
+                )
             });
             if !already {
                 found.push(audio);
             }
         }
 
+        found.retain(|d| d.endpoint_id.is_some() || d.connected);
         found.sort_by(|a, b| {
-            let ka = (a.endpoint_id.is_some(), a.connected, a.paired);
-            let kb = (b.endpoint_id.is_some(), b.connected, b.paired);
+            let ka = (a.endpoint_id.is_some(), a.connected);
+            let kb = (b.endpoint_id.is_some(), b.connected);
             kb.cmp(&ka).then_with(|| a.name.cmp(&b.name))
         });
 
@@ -3929,7 +4233,7 @@ fn scan_windows_bt_radios_with_endpoints(
         if found.is_empty() {
             BtScanOutcome {
                 status: ScanStatus::NoDevicesFound,
-                message: "Bluetooth is on, but no paired or nearby Bluetooth devices were found.".to_string(),
+                message: "No connected Bluetooth audio devices detected right now.".to_string(),
                 devices: found,
                 radio_count: radio_count.max(1),
                 all_render: all_render.to_vec(),
@@ -3938,7 +4242,7 @@ fn scan_windows_bt_radios_with_endpoints(
             BtScanOutcome {
                 status: ScanStatus::Detected,
                 message: format!(
-                    "Found {} Bluetooth device{} ({ready_cnt} audio ready).",
+                    "Found {} connected Bluetooth device{} ({ready_cnt} audio ready).",
                     found.len(),
                     if found.len() == 1 { "" } else { "s" }
                 ),
@@ -4211,5 +4515,226 @@ mod tests {
         assert!(x1.connected);
         assert_eq!(x1.diag_state, "Disabled");
         assert_eq!(x1.diag_endpoint_name, "Headphones (X1 Stereo)");
+    }
+
+    #[test]
+    fn test_builtin_laptop_speaker_detection_toggle_and_role() {
+        let lap = AudioDeviceInfo {
+            id: "lap-realtek".to_string(),
+            name: "Speakers (Realtek(R) Audio)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            is_laptop_hint: true,
+            is_default: true,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let bt1 = mk_dev("bt-1", "Headphones (BT SPEAKER)", false, false, true);
+        let bt2 = mk_dev("bt-2", "Headphones (X1)", false, false, true);
+        let devs = vec![lap.clone(), bt1, bt2];
+
+        let detected = detect_builtin_laptop_speaker(&devs).expect("internal laptop speaker");
+        assert_eq!(detected.device_id, "lap-realtek");
+        assert_eq!(detected.name, "Speakers (Realtek(R) Audio)");
+        assert!(filter_wired_outputs(&devs, &[]).is_empty(), "0 external wired devices");
+
+        let mut settings = AppSettings::default();
+        settings.enable_laptop_speaker = true;
+        settings.laptop_role_unlocked = true;
+        settings.laptop_speaker_role = SpeakerRole::FrontLR;
+        settings.mute_laptop = true;
+        settings.center_gain_db = 3.5;
+
+        let mut st = DeviceSetupState::new(&settings, &devs);
+        assert!(st.builtin_laptop.is_some());
+        assert!(st.laptop_speaker_enabled);
+        assert_eq!(st.laptop_speaker_role, SpeakerRole::FrontLR);
+        assert!(st.laptop_speaker_muted);
+        assert!((st.laptop_speaker_gain_db - 3.5).abs() < 1e-6);
+        assert!(st.can_save(), "Enabled Laptop Speaker with 0 wired must allow Save & Continue");
+
+        let review = st.build_review_picks();
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].device_id, "lap-realtek");
+        assert_eq!(review[0].role, SpeakerRole::FrontLR);
+
+        // Default allow_multi_bt = true allows selecting multiple BT speakers simultaneously; explicit cap still works if requested
+        assert!(settings.allow_multi_bt, "Default settings must enable multi-Bluetooth selection");
+        let bt1_entry = BluetoothDeviceEntry {
+            name: "BT SPEAKER".to_string(),
+            endpoint_id: Some("bt-1".to_string()),
+            connected: true,
+            paired: true,
+            mac_address: "B83BB0979A4A".to_string(),
+            ..Default::default()
+        };
+        let bt2_entry = BluetoothDeviceEntry {
+            name: "X1".to_string(),
+            endpoint_id: Some("bt-2".to_string()),
+            connected: true,
+            paired: true,
+            mac_address: "3BC88E486C5D".to_string(),
+            ..Default::default()
+        };
+        st.toggle_bt_device(&bt1_entry);
+        st.toggle_bt_device(&bt2_entry);
+        assert_eq!(st.bt_selected_count(), 2, "Default toggle must allow selecting 2+ BT speakers simultaneously");
+        st.toggle_bt_device_with_limit(&bt1_entry, false);
+        assert_eq!(st.bt_selected_count(), 1, "Explicit single-BT mode keeps at most 1 active BT speaker");
+        st.toggle_bt_device_with_limit(&bt1_entry, true);
+        assert_eq!(st.bt_selected_count(), 2, "Multi-BT mode allows 2+ simultaneous BT speakers");
+
+        st.clear_bt_selections();
+        st.laptop_speaker_enabled = false;
+        assert!(st.build_review_picks().is_empty());
+    }
+
+    #[test]
+    fn test_configure_device_shows_only_currently_available_devices() {
+        let lap = AudioDeviceInfo {
+            id: "lap-1".to_string(),
+            name: "Speakers (Realtek(R) Audio)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            is_laptop_hint: true,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let bt_online = mk_dev("bt-live", "Headphones (X1)", false, false, true);
+        let mut bt_offline = mk_dev("bt-off", "Headphones (Old Offline Speaker)", false, false, true);
+        bt_offline.state_bits = 8; // DEVICE_STATE_UNPLUGGED
+        bt_offline.state_label = "Unplugged".to_string();
+
+        let mut settings = AppSettings::default();
+        settings.configured_speakers = vec![
+            ConfiguredSpeakerPick {
+                device_id: "bt-live".to_string(),
+                device_name: "Headphones (X1)".to_string(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::RearLeft,
+            },
+            ConfiguredSpeakerPick {
+                device_id: "bt-off".to_string(),
+                device_name: "Headphones (Old Offline Speaker)".to_string(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::RearRight,
+            },
+        ];
+
+        let st = DeviceSetupState::new(&settings, &[lap, bt_online, bt_offline]);
+        assert_eq!(st.bt_devices.len(), 1, "Configure Device must show ONLY currently available/connected BT devices");
+        assert_eq!(st.bt_devices[0].name, "Headphones (X1)");
+        assert!(st.disconnected_saved_wired_names.is_empty());
+        assert!(st.disconnected_saved_bt_names.is_empty());
+        let picks = st.build_configured_picks();
+        assert_eq!(picks.len(), 1, "Offline/disconnected saved devices must not remain active on Configure page");
+        assert_eq!(picks[0].device_id, "bt-live");
+        assert_eq!(picks[0].role, SpeakerRole::RearLeft, "Preserves user-assigned role silently without dropdown on Configure page");
+    }
+
+    #[test]
+    fn test_hfp_only_bt_endpoint_never_promoted_as_audio_ready() {
+        let mut hfp = mk_dev("bt-hfp", "Headset (BT SPEAKER Hands-Free)", false, false, true);
+        hfp.instance_id = r"BTHHFENUM\BTHHFPAUDIO\8&1234&0".to_string();
+        hfp.bt_profile = "HFP Hands-Free".to_string();
+        hfp.bt_mac = "B83BB0979A4A".to_string();
+        hfp.container_id = "11111111-1111-1111-1111-111111111111".to_string();
+        hfp.state_bits = 1; // Active
+
+        let mut a2dp_disabled = mk_dev("bt-a2dp", "Headphones (BT SPEAKER)", false, false, true);
+        a2dp_disabled.instance_id = r"BTHENUM\DEV_B83BB0979A4A\7&5678&0".to_string();
+        a2dp_disabled.bt_profile = "A2DP Stereo".to_string();
+        a2dp_disabled.bt_mac = "B83BB0979A4A".to_string();
+        a2dp_disabled.container_id = "11111111-1111-1111-1111-111111111111".to_string();
+        a2dp_disabled.state_bits = 2; // Disabled
+
+        let mut entry = BluetoothDeviceEntry {
+            name: "BT SPEAKER".to_string(),
+            mac_address: "B83BB0979A4A".to_string(),
+            container_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            connected: true,
+            paired: true,
+            ..Default::default()
+        };
+        apply_wasapi_match(&mut entry, &[hfp, a2dp_disabled]);
+        assert!(
+            entry.endpoint_id.is_none(),
+            "HFP-only active endpoint must NOT become audio-ready endpoint_id when A2DP is disabled"
+        );
+        assert!(entry.connected);
+        assert!(entry.diag_profile.contains("A2DP"));
+    }
+
+    #[test]
+    fn test_distinct_mac_or_container_bt_devices_stay_separate() {
+        let mut bt1 = mk_dev("bt-a", "Headphones (X1)", false, false, true);
+        bt1.interface_name = "BT Audio".to_string();
+        bt1.bt_mac = "111111111111".to_string();
+        bt1.container_id = "aaaa-0001".to_string();
+
+        let mut bt2 = mk_dev("bt-b", "Headphones (X1)", false, false, true);
+        bt2.interface_name = "BT Audio".to_string();
+        bt2.bt_mac = "222222222222".to_string();
+        bt2.container_id = "bbbb-0002".to_string();
+
+        let grouped = filter_bluetooth_audio_outputs(&[bt1, bt2]);
+        assert_eq!(grouped.len(), 2, "Two distinct BT hardware devices must never collapse together");
+    }
+
+    #[test]
+    fn test_multi_bt_toggle_keeps_previous_and_avoids_laptop_center_role() {
+        let lap = AudioDeviceInfo {
+            id: "lap-realtek".to_string(),
+            name: "Speakers (Realtek(R) Audio)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            is_laptop_hint: true,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let bt1_dev = mk_dev("bt-1", "Headphones (X1)", false, false, true);
+        let bt2_dev = mk_dev("bt-2", "Headphones (BT SPEAKER)", false, false, true);
+        let mut settings = AppSettings::default();
+        settings.allow_multi_bt = false; // Regression guard: Configure page multi-select must ignore old single-BT flag
+        settings.enable_laptop_speaker = true;
+        settings.laptop_speaker_role = SpeakerRole::Center;
+
+        let mut st = DeviceSetupState::new(&settings, &[lap, bt1_dev, bt2_dev]);
+        let bt1_entry = BluetoothDeviceEntry {
+            name: "X1".to_string(),
+            endpoint_id: Some("bt-1".to_string()),
+            connected: true,
+            paired: true,
+            mac_address: "3BC88E486C5D".to_string(),
+            ..Default::default()
+        };
+        let bt2_entry = BluetoothDeviceEntry {
+            name: "BT SPEAKER".to_string(),
+            endpoint_id: Some("bt-2".to_string()),
+            connected: true,
+            paired: true,
+            mac_address: "B83BB0979A4A".to_string(),
+            ..Default::default()
+        };
+        st.toggle_bt_device(&bt1_entry);
+        st.toggle_bt_device(&bt2_entry);
+        assert_eq!(st.bt_selected_count(), 2, "Second BT click must never deselect the first BT speaker");
+        assert_eq!(st.ready_speaker_count(&[]), 3, "Laptop + 2 active BT speakers => 3 speakers ready");
+        assert_eq!(
+            st.ready_speaker_count(&["bt-2".to_string()]),
+            2,
+            "Adapter-blocked BT endpoint must be subtracted from speakers-ready count so it matches active streams"
+        );
+        let picks = st.build_configured_picks();
+        assert_eq!(picks.len(), 2);
+        assert!(
+            picks.iter().all(|p| p.role != SpeakerRole::Center),
+            "External BT picks must avoid Center when Laptop Speaker owns Center"
+        );
     }
 }

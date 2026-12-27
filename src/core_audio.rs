@@ -284,6 +284,7 @@ pub fn get_friendly_name(dev: &IMMDevice) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn is_mmdevice_bluetooth(dev: &IMMDevice, friendly_name: &str) -> bool {
     let instance_id = unsafe {
         dev.OpenPropertyStore(STGM_READ)
@@ -739,7 +740,16 @@ pub fn open_low_latency_render_device_res(
     let dev = get_device_by_id(en, dev_id)
         .ok_or_else(|| "Audio endpoint is disabled or disconnected".to_string())?;
     let friendly = get_friendly_name(&dev);
-    let is_bt = is_mmdevice_bluetooth(&dev, &friendly);
+    let inst_id = unsafe {
+        dev.OpenPropertyStore(STGM_READ)
+            .ok()
+            .map(|st| read_store_string(&st, &PKEY_MMDEVICE_INSTANCE_ID))
+            .unwrap_or_default()
+    };
+    let (is_bt, bt_prof) = classify_bt_from_metadata(&inst_id, &friendly);
+    if is_bt && bt_prof == "HFP Hands-Free" {
+        return Err("Hands-Free (HFP) telephony endpoint skipped to keep A2DP Stereo clear".to_string());
+    }
 
     unsafe {
         // Path A: Try IAudioClient3 low-latency period for wired / built-in outputs
@@ -840,9 +850,9 @@ pub fn open_low_latency_render_device_res(
         // Path B: Standard shared-mode initialization (first try event-driven if non-BT, then polling)
         let buf_hns: i64 = if is_bt {
             match latency_mode {
-                "ultra" | "low" => 450_000,
-                "smooth" | "safe" => 1_200_000,
-                _ => 700_000,
+                "ultra" | "low" => 240_000,
+                "smooth" | "safe" => 600_000,
+                _ => 340_000,
             }
         } else {
             match latency_mode {
@@ -880,8 +890,7 @@ pub fn open_low_latency_render_device_res(
             if let Ok(p) = client.GetMixFormat() {
                 if !p.is_null() {
                     let wf = &*p;
-                    let rate_ok = !prefer_event_callback || (wf.nSamplesPerSec as i32 == target_sr);
-                    if wf.nChannels == 2 && wf.wBitsPerSample == 32 && is_float_format(p) && rate_ok {
+                    if wf.nChannels == 2 && wf.wBitsPerSample == 32 && is_float_format(p) && wf.nSamplesPerSec >= 8000 {
                         dev_sr = (wf.nSamplesPerSec as i32).max(8000);
                         mix_ptr = p;
                         use_fallback = false;
