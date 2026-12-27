@@ -36,4 +36,3 @@ Copy `target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe` to `CenterStage
 - `Cargo.toml` / `Cargo.lock` / `rust-toolchain.toml` — Rust package & toolchain manifest
 - `src/` — 100% pure Rust modules (`main.rs`, `app_ui.rs`, `video_player.rs`, `audio_router.rs`, `core_audio.rs`, `dsp.rs`, `media_decoder.rs`, `models.rs`, `settings_store.rs`)
 - `data/settings.json` — Unified auto-saved audio settings
-- `test-media/` — Built-in 4.1 voice & subwoofer test sample
