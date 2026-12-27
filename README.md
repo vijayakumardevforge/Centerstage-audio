@@ -13,15 +13,15 @@ Use it to dedicate your laptop's built-in speakers to crisp Center dialogue whil
   - Checks Windows A2DP audio readiness, offers an in-app A2DP enable action with endpoint diagnostics, and detects duplicate speaker role conflicts.
   - Lets you assign roles (`Front L/R`, `Front Left`, `Front Right`, `Center (Dialogue)`, `Rear Left`, `Rear Right`, `Subwoofer (LFE)`, `Mirror All`), play per-device test tones, and review the full synchronized setup before saving.
 - **Dynamic Connected-Only UI**
-  - Defaults to a compact, zero-scroll **Simple** layout showing only **actively connected** speaker cards and live level meters — disconnected or standby devices stay tucked inside **Speakers & Sync**.
+  - Defaults to a compact, zero-scroll **Simple View** layout showing only **actively connected** speaker cards and live level meters — disconnected or standby devices stay tucked inside **Speakers & Sync**.
   - Adaptive speaker stage reflows automatically as wired or Bluetooth devices connect or disconnect.
   - Uses custom vector icons, stacked `Label / Value` sliders (double-click to reset), pill toggles, and confirmation steps before swapping speakers, applying routing presets, or resetting defaults.
 - **Live Center-Fill (WASAPI Loopback)**
   - Captures Windows playback audio read-only on the primary output device.
   - Extracts Center dialogue using a real-time **512-pt Radix-2 STFT FFT** processor (`CenterExtractor`) with **Dialogue Clarity EQ** (`high-pass`, `presence` bell, `low-pass`), fractional/integer delay lines, rear surround filtering, subwoofer crossover, soft limiting, and clean peak limiting (`CleanPeakLimiter`).
-- **5.1 / Media Split + Native Video Player**
+- **Cinema 5.1 + Native Video Player**
   - Plays discrete multichannel files (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.ts`, `.m2ts`, `.wmv`, `.wav`, `.mp3`, `.flac`, `.m4a`, `.aac`, `.ac3`, `.eac3`, `.dts`) via `ffmpeg`/`ffprobe` or the built-in WAV decoder.
-  - Includes a native video viewport, `.srt`/`.vtt` subtitles, fullscreen mode, audio track switching, and routing presets (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap Front L ↔ R**) plus an expandable 5.1/7.1 percentage routing matrix.
+  - Includes a native video viewport, `.srt`/`.vtt` subtitles, fullscreen mode, audio track switching, and routing presets (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap L <-> R**) plus an expandable 5.1/7.1 percentage routing matrix.
   - Automatically folds missing channels cleanly when optional Bluetooth speakers disconnect.
 - **Sync & Calibration (`Test & Sync`)**
   - Plays isolated channel test tones (`FL`, `FC`, `FR`, `SL`, `SR`, `LFE`, `SYNC`), provides pan sweep testing, and exposes per-channel timing alignment and clock-drift status.
@@ -48,8 +48,8 @@ Use it to dedicate your laptop's built-in speakers to crisp Center dialogue whil
 
 | View | Tabs | Purpose |
 | --- | --- | --- |
-| **Simple** *(default)* | `Listen`, `5.1 / Media`, `Test & Sync` | Daily listening with live connected speakers, quick controls, media playback, and channel tests |
-| **Advanced Controls** | `Listen`, `Speakers & Sync`, `Tuning & EQ`, `Routing & 5.1`, `Test & Sync` | Full device/reconfigure controls, per-device delay alignment, STFT Center Extractor & interactive EQ graph, and 5.1/7.1 routing matrix |
+| **Simple View** *(default)* | `Mixer`, `Cinema 5.1`, `Test & Sync` | Daily listening with live connected speakers, quick controls, media playback, and channel tests |
+| **Advanced** | `Mixer`, `Advanced Settings`, `Speakers & Sync`, `Tuning & EQ`, `Cinema 5.1`, `Test & Sync` | Role overrides, multi-Bluetooth options, per-device delay alignment, STFT Center Extractor & interactive EQ graph, and 5.1/7.1 routing matrix |
 
 ---
 
@@ -57,7 +57,7 @@ Use it to dedicate your laptop's built-in speakers to crisp Center dialogue whil
 
 | Key | Context | Action |
 | --- | --- | --- |
-| `Space` | `5.1 / Media` / `Routing & 5.1` (media loaded) | Play / Pause media |
+| `Space` | `Cinema 5.1` (media loaded) | Play / Pause media |
 | `Space` | Other tabs (no control focused) | Pause / Resume live audio engine |
 | `M` | Any tab (no control focused) | Toggle Master Mute |
 | `Left` / `Right` | Media loaded | Seek `-10s` / `+10s` |
@@ -73,7 +73,7 @@ Use it to dedicate your laptop's built-in speakers to crisp Center dialogue whil
 - **Windows 10 / 11** (uses Win32 WASAPI, Bluetooth, Registry, Dialogs, and Tray APIs).
 - **Rust toolchain:** `stable-x86_64-pc-windows-gnu` (pinned in `rust-toolchain.toml` and `.cargo/config.toml`).
 - **MinGW-w64 (`dlltool.exe`, optional `windres.exe`):** Required on `PATH` for the `windows-gnu` target (for example, WinLibs POSIX MSVCRT installed via `winget`). `build.rs` automatically runs `windres.exe` when found on `PATH` or under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\*WinLibs*\mingw64\bin` to embed `assets/centerstage.ico` into the `.exe`.
-- **Optional — FFmpeg (`ffmpeg.exe` & `ffprobe.exe`):** Required on `PATH` for decoding compressed video and multichannel audio formats in **5.1 / Media**. Uncompressed `.wav` files decode natively in Rust.
+- **Optional — FFmpeg (`ffmpeg.exe` & `ffprobe.exe`):** Required on `PATH` for decoding compressed video and multichannel audio formats in **Cinema 5.1**. Uncompressed `.wav` files decode natively in Rust.
 
 ### Commands
 
@@ -117,8 +117,6 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 │   ├── models.rs               # Speaker roles, routing matrix, EQ & AppSettings schemas
 │   ├── settings_store.rs       # Persistent JSON storage (data/settings.json)
 │   └── brand_icon.rs           # Canonical vector logo & window/tray icon generation
-├── test-media/
-│   └── CenterStage_41_Speaker_Test.mp4
 └── data/settings.json          # Local auto-saved settings (gitignored)
 ```
 
@@ -126,6 +124,5 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 
 ## Notes & Troubleshooting
 
-- **Bluetooth shows connected without audio:** Click **Reconfigure Device** in the footer to open the **Device Setup** wizard and check whether Windows started the A2DP audio profile. Use the in-app enable button or **Open Sound Settings** if needed. Some Bluetooth adapters only allow one active A2DP audio stream at a time; disconnecting or disabling unused Bluetooth speakers avoids conflicts.
-- **Built-in test file:** Use `test-media/CenterStage_41_Speaker_Test.mp4` in **5.1 / Media** to confirm isolated Front L/R, Center, rear, and subwoofer routing.
+- **Bluetooth shows connected without audio:** Click **Reconfigure Speakers** in the footer to open the **Device Setup** wizard and check whether Windows started the A2DP audio profile. Use the in-app enable button or **Open Sound Settings** if needed. Some Bluetooth adapters only allow one active A2DP audio stream at a time; disconnecting or disabling unused Bluetooth speakers avoids conflicts.
 - **No separate system driver required:** CenterStage operates purely in user mode via Windows WASAPI and never modifies audio drivers or registry entries.
