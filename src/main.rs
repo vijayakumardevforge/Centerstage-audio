@@ -114,8 +114,8 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
             .with_icon(brand_icon::egui_window_icon())
-            .with_inner_size([1180.0, 710.0])
-            .with_min_inner_size([940.0, 620.0]),
+            .with_inner_size([1280.0, 730.0])
+            .with_min_inner_size([980.0, 620.0]),
         ..Default::default()
     };
 

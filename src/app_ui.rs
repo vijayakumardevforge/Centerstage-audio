@@ -25,23 +25,24 @@ use crate::video_player::NativeVideoPlayer;
 
 pub type FilePickerFn = Arc<dyn Fn() -> String + Send + Sync>;
 
-// CenterStage Studio Design System Palette (Stitch Desktop Studio)
-pub(crate) const BG_APP: Color32 = Color32::from_rgb(16, 20, 24);         // #101418 surface
-pub(crate) const BG_CARD_LOW: Color32 = Color32::from_rgb(24, 28, 32);    // #181C20 surface-container-low
-pub(crate) const BG_CARD: Color32 = Color32::from_rgb(28, 32, 36);        // #1C2024 surface-container
-pub(crate) const BG_WELL: Color32 = Color32::from_rgb(10, 15, 19);        // #0A0F13 surface-container-lowest
-pub(crate) const BG_CONTROL: Color32 = Color32::from_rgb(38, 42, 47);     // #262A2F surface-container-high
-pub(crate) const BG_HOVER: Color32 = Color32::from_rgb(49, 53, 58);       // #31353A surface-container-highest
-pub(crate) const BORDER_LINE: Color32 = Color32::from_rgb(63, 72, 80);    // #3F4850 outline-variant
-pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(223, 227, 232); // #DFE3E8 on-surface
-pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(191, 199, 210);  // #BFC7D2 on-surface-variant
-pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(137, 146, 155);    // #89929B outline
-pub(crate) const ACCENT_CYAN: Color32 = Color32::from_rgb(147, 204, 255); // #93CCFF primary
-pub(crate) const ON_PRIMARY: Color32 = Color32::from_rgb(0, 51, 81);      // #003351 on-primary
-pub(crate) const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 183, 125); // #FFB77D secondary (Center Dialogue)
-pub(crate) const ACCENT_AMBER_CONTAINER: Color32 = Color32::from_rgb(217, 119, 7); // #D97707
-pub(crate) const STATUS_SUCCESS: Color32 = Color32::from_rgb(110, 231, 183); // #6EE7B7 success
-pub(crate) const STATUS_RED: Color32 = Color32::from_rgb(255, 180, 171);  // #FFB4AB error
+// CenterStage Studio Design System Palette (Warm Obsidian & Champagne Gold)
+pub(crate) const BG_APP: Color32 = Color32::from_rgb(13, 11, 10);            // #0D0B0A warm obsidian canvas
+pub(crate) const BG_SIDEBAR: Color32 = Color32::from_rgb(17, 15, 13);        // #110F0D smoked espresso rail
+pub(crate) const BG_CARD_LOW: Color32 = Color32::from_rgb(20, 18, 16);       // #141210 surface-container-low
+pub(crate) const BG_CARD: Color32 = Color32::from_rgb(24, 21, 19);           // #181513 surface-container
+pub(crate) const BG_SUBCARD: Color32 = Color32::from_rgb(29, 25, 22);        // #1D1916 speaker node inset card
+pub(crate) const BG_WELL: Color32 = Color32::from_rgb(14, 12, 11);           // #0E0C0B recessed trough
+pub(crate) const BG_CONTROL: Color32 = Color32::from_rgb(36, 31, 27);        // #241F1B dark espresso control
+pub(crate) const BG_HOVER: Color32 = Color32::from_rgb(49, 42, 36);          // #312A24 warm hover
+pub(crate) const BORDER_LINE: Color32 = Color32::from_rgb(46, 39, 33);       // #2E2721 warm hairline border
+pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 236, 228);   // #F3ECE4 warm soft ivory
+pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(169, 158, 146);     // #A99E92 warm stone gray
+pub(crate) const TEXT_DIM: Color32 = Color32::from_rgb(119, 110, 101);       // #776E65 warm taupe
+pub(crate) const ACCENT_CYAN: Color32 = Color32::from_rgb(234, 200, 158);    // #EAC89E brushed champagne gold (primary accent)
+pub(crate) const ON_PRIMARY: Color32 = Color32::from_rgb(27, 20, 14);         // #1B140E deep espresso on gold
+pub(crate) const ACCENT_AMBER: Color32 = Color32::from_rgb(240, 176, 96);    // #F0B060 honey amber (Center / Crown / Warning)
+pub(crate) const STATUS_SUCCESS: Color32 = Color32::from_rgb(82, 214, 148);  // #52D694 live emerald dot
+pub(crate) const STATUS_RED: Color32 = Color32::from_rgb(242, 118, 108);     // #F2766C warm coral error/mute
 
 const MATRIX_COLS: [&str; 8] = ["FL", "FR", "FC", "LFE", "SL", "SR", "BL", "BR"];
 
@@ -58,8 +59,10 @@ enum NavTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VectorIcon {
     Listen,
+    Waveform,
     Sliders,
     Speakers,
+    Headphones,
     Movie,
     Test,
     Play,
@@ -72,6 +75,15 @@ pub(crate) enum VectorIcon {
     Fullscreen,
     Warning,
     Info,
+    Crown,
+    Gear,
+    User,
+    Leaf,
+    Bolt,
+    Music,
+    Moon,
+    Check,
+    Bars,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -517,224 +529,294 @@ impl CenterStageApp {
         });
     }
 
-    fn render_top_bar(&mut self, ui: &mut Ui) {
-        Frame::none()
-            .fill(BG_CARD_LOW)
-            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-            .inner_margin(Margin::symmetric(16.0, 9.0))
-            .rounding(Rounding::same(12.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Left: Unified Brand Logo + Title
-                    let active_sig = self.telemetry.running && self.telemetry.signal_detected;
-                    let t_now = ui.ctx().input(|i| i.time) as f32;
-                    crate::brand_icon::paint_brand_logo(
-                        ui,
-                        "top_hdr_logo",
-                        Vec2::new(26.0, 26.0),
-                        active_sig,
-                        t_now,
-                        self.device_setup.reduced_motion,
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("CenterStage Audio")
-                            .size(16.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
+    fn render_sidebar(&mut self, ui: &mut Ui) {
+        let panel_rect = ui.max_rect();
+        paint_ambient_silk_waves(ui.painter_at(panel_rect), panel_rect, true);
 
-                    ui.add_space(14.0);
+        let t_now = ui.ctx().input(|i| i.time) as f32;
+        let active_sig = self.telemetry.running && self.telemetry.signal_detected;
 
-                    // Center: Studio Navigation Tabs (Stitch progressive layout)
-                    let tabs: &[(NavTab, VectorIcon, &str)] = if self.show_advanced {
-                        &[
-                            (NavTab::Listen, VectorIcon::Listen, "Mixer"),
-                            (NavTab::AdvancedSettings, VectorIcon::Sliders, "Advanced Settings"),
-                            (NavTab::SpeakersSync, VectorIcon::Speakers, "Speakers & Sync"),
-                            (NavTab::TuningEq, VectorIcon::Sliders, "Tuning & EQ"),
-                            (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
-                            (NavTab::TestSync, VectorIcon::Test, "Test & Sync"),
-                        ]
+        ui.vertical(|ui| {
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                crate::brand_icon::paint_studio_brand_mark(
+                    ui,
+                    "sidebar_studio_logo",
+                    Vec2::new(40.0, 40.0),
+                    active_sig,
+                    t_now,
+                    self.device_setup.reduced_motion,
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("CenterStage")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Audio")
+                        .size(13.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+
+            ui.add_space(16.0);
+
+            let main_items = [
+                (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
+                (NavTab::TestSync, VectorIcon::Refresh, "Test & Sync"),
+            ];
+            for (tab, icon, label) in main_items {
+                let active = self.active_tab == tab;
+                if sidebar_nav_button(ui, icon, label, active) {
+                    self.switch_tab(tab, ui.ctx());
+                }
+                ui.add_space(4.0);
+            }
+
+            if self.show_advanced {
+                ui.add_space(6.0);
+                ui.label(RichText::new("  ADVANCED").size(9.5).color(TEXT_DIM));
+                ui.add_space(3.0);
+                for (tab, icon, label) in [
+                    (NavTab::AdvancedSettings, VectorIcon::Sliders, "Overrides"),
+                    (NavTab::SpeakersSync, VectorIcon::Speakers, "Speakers & Sync"),
+                    (NavTab::TuningEq, VectorIcon::Bars, "Tuning & EQ"),
+                ] {
+                    let active = self.active_tab == tab;
+                    if sidebar_nav_button(ui, icon, label, active) {
+                        self.switch_tab(tab, ui.ctx());
+                    }
+                    ui.add_space(3.0);
+                }
+            }
+
+            let avail_bottom = (ui.available_height() - 82.0).max(8.0);
+            ui.add_space(avail_bottom);
+
+            let ctx_copy = ui.ctx().clone();
+            if sidebar_util_button(
+                ui,
+                VectorIcon::Gear,
+                "Settings",
+                self.show_advanced && self.active_tab == NavTab::AdvancedSettings,
+            ) {
+                self.show_advanced = !self.show_advanced;
+                if self.show_advanced {
+                    self.adv_draft_laptop_role = if self.settings.laptop_role_unlocked {
+                        self.settings.laptop_speaker_role
                     } else {
-                        &[
-                            (NavTab::Listen, VectorIcon::Listen, "Mixer"),
-                            (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
-                            (NavTab::TestSync, VectorIcon::Test, "Test & Sync"),
-                        ]
+                        SpeakerRole::Center
                     };
+                    self.adv_draft_multi_bt = self.settings.allow_multi_bt;
+                    self.switch_tab(NavTab::AdvancedSettings, &ctx_copy);
+                } else if matches!(
+                    self.active_tab,
+                    NavTab::AdvancedSettings | NavTab::SpeakersSync | NavTab::TuningEq
+                ) {
+                    self.switch_tab(NavTab::Listen, &ctx_copy);
+                }
+            }
+            ui.add_space(2.0);
+            if sidebar_util_button(ui, VectorIcon::Info, "About", self.show_about) {
+                self.show_about = !self.show_about;
+            }
+        });
+    }
 
-                    Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                        .inner_margin(Margin::same(3.0))
-                        .rounding(Rounding::same(8.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for &(tab, icon, label) in tabs {
-                                    let active = self.active_tab == tab;
-                                    if nav_pill_button(ui, icon, label, active) {
-                                        self.switch_tab(tab, ui.ctx());
-                                    }
-                                }
-                            });
-                        });
+    fn render_top_bar(&mut self, ui: &mut Ui, show_brand_inline: bool) {
+        let bar_rect = ui.max_rect();
+        paint_ambient_silk_waves(ui.painter_at(bar_rect), bar_rect, false);
 
-                    // Right: Advanced toggle, connection dot + latency, Master Vol, Mute All, Pause
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let pause_lbl = if self.telemetry.running { "Pause" } else { "Resume" };
-                        let pause_icon = if self.telemetry.running {
-                            VectorIcon::Pause
-                        } else {
-                            VectorIcon::Play
-                        };
-                        if action_button(
-                            ui,
-                            Some(pause_icon),
-                            pause_lbl,
-                            !self.telemetry.running,
-                            ACCENT_CYAN,
-                            "Space to toggle Pause / Resume engine",
-                        ) {
-                            if self.telemetry.running {
-                                self.router.stop();
-                            } else {
-                                self.router.start();
-                            }
-                        }
+        ui.horizontal(|ui| {
+            if show_brand_inline {
+                let active_sig = self.telemetry.running && self.telemetry.signal_detected;
+                let t_now = ui.ctx().input(|i| i.time) as f32;
+                crate::brand_icon::paint_studio_brand_mark(
+                    ui,
+                    "top_hdr_logo",
+                    Vec2::new(26.0, 26.0),
+                    active_sig,
+                    t_now,
+                    self.device_setup.reduced_motion,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("CenterStage Audio")
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(10.0);
+            }
 
-                        let mute_icon = if self.master_mute {
-                            VectorIcon::Mute
-                        } else {
-                            VectorIcon::Unmute
-                        };
-                        if danger_toggle_button(
-                            ui,
-                            mute_icon,
-                            if self.master_mute { "Unmute All" } else { "Mute All" },
-                            self.master_mute,
-                            "Mute or unmute all connected speakers (shortcut: M)",
-                        ) {
-                            self.router.set_master_mute(!self.master_mute);
-                        }
+            // Segmented Studio Navigation Pills (Sidebar hosts Advanced sub-tabs cleanly)
+            let tabs: &[(NavTab, VectorIcon, &str)] = if show_brand_inline && self.show_advanced {
+                &[
+                    (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                    (NavTab::AdvancedSettings, VectorIcon::Sliders, "Overrides"),
+                    (NavTab::SpeakersSync, VectorIcon::Speakers, "Speakers"),
+                    (NavTab::TuningEq, VectorIcon::Bars, "EQ"),
+                    (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema"),
+                    (NavTab::TestSync, VectorIcon::Refresh, "Test"),
+                ]
+            } else {
+                &[
+                    (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                    (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
+                    (NavTab::TestSync, VectorIcon::Refresh, "Test & Sync"),
+                ]
+            };
 
-                        // Master Volume compact pill slider
-                        let mut m_pct = (self.settings.master_volume.clamp(0.0, 1.0) * 100.0) as f32;
-                        Frame::none()
-                            .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                            .inner_margin(Margin::symmetric(9.0, 4.0))
-                            .rounding(Rounding::same(8.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:.0}%", m_pct))
-                                            .size(11.0)
-                                            .family(FontFamily::Monospace)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.scope(|ui| {
-                                        ui.visuals_mut().widgets.inactive.bg_fill = BG_CONTROL;
-                                        ui.visuals_mut().selection.bg_fill = ACCENT_CYAN;
-                                        ui.spacing_mut().slider_width = 58.0;
-                                        let mv_resp = ui.add(Slider::new(&mut m_pct, 0.0..=100.0).show_value(false));
-                                        if mv_resp.changed() {
-                                            self.settings.master_volume = (m_pct / 100.0) as f64;
-                                            self.commit_settings(false);
-                                        }
-                                        if mv_resp.drag_stopped() {
-                                            self.commit_settings(true);
-                                        }
-                                    });
-                                });
-                            });
-
-                        // Compact status pill (mint green dot when connected/running)
-                        let conn_count = connected_physical_count(&self.telemetry, &self.settings);
-                        let badge_delay_ms =
-                            compute_badge_delay_ms(&self.telemetry, &self.settings, conn_count);
-                        let dot_col = if !self.telemetry.running || conn_count == 0 {
-                            TEXT_DIM
-                        } else if self.telemetry.feedback_blocked || !self.telemetry.error.is_empty()
-                        {
-                            STATUS_RED
-                        } else {
-                            STATUS_SUCCESS
-                        };
-                        let status_tip = if self.settings.show_technical_details {
-                            format!(
-                                "Status: {}\nConnected Speakers: {}\nSample Rate: {} Hz\nActive Delay: {:.1} ms (BT Software: {:.1} ms | HW Floor: {:.1} ms | Drift: {:+.1} ppm)",
-                                self.telemetry.status,
-                                conn_count,
-                                self.telemetry.sample_rate,
-                                badge_delay_ms,
-                                self.telemetry.bt_software_delay_ms,
-                                self.telemetry.bt_hardware_floor_ms,
-                                self.telemetry.drift_ppm,
-                            )
-                        } else if !self.telemetry.sync_note.is_empty() {
-                            format!(
-                                "Connected Speakers: {}\nSync Delay: {:.1} ms\n{}",
-                                conn_count, badge_delay_ms, self.telemetry.sync_note
-                            )
-                        } else {
-                            format!(
-                                "Connected Speakers: {}\nSync Delay: {:.1} ms",
-                                conn_count, badge_delay_ms
-                            )
-                        };
-                        let badge_resp = Frame::none()
-                            .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                            .inner_margin(Margin::symmetric(10.0, 5.0))
-                            .rounding(Rounding::same(99.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (dot_r, _) =
-                                        ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                                    ui.painter().circle_filled(dot_r.center(), 4.0_f32, dot_col);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.1} ms · {} active",
-                                            badge_delay_ms,
-                                            conn_count
-                                        ))
-                                        .size(11.8)
-                                        .family(FontFamily::Monospace)
-                                        .color(TEXT_MUTED),
-                                    );
-                                });
-                            })
-                            .response;
-                        dark_tooltip(badge_resp, &status_tip);
-
-                        if action_button(
-                            ui,
-                            Some(VectorIcon::Sliders),
-                            if self.show_advanced { "Simple View" } else { "Advanced" },
-                            self.show_advanced,
-                            ACCENT_AMBER,
-                            "Open Advanced Settings (role overrides, multi-Bluetooth, delays, EQ & Matrix) or return to Simple View",
-                        ) {
-                            self.show_advanced = !self.show_advanced;
-                            if self.show_advanced {
-                                self.adv_draft_laptop_role = if self.settings.laptop_role_unlocked {
-                                    self.settings.laptop_speaker_role
-                                } else {
-                                    SpeakerRole::Center
-                                };
-                                self.adv_draft_multi_bt = self.settings.allow_multi_bt;
-                                self.switch_tab(NavTab::AdvancedSettings, ui.ctx());
-                            } else if matches!(
-                                self.active_tab,
-                                NavTab::AdvancedSettings | NavTab::SpeakersSync | NavTab::TuningEq
-                            ) {
-                                self.switch_tab(NavTab::Listen, ui.ctx());
+            Frame::none()
+                .fill(BG_CARD_LOW)
+                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                .inner_margin(Margin::same(3.0))
+                .rounding(Rounding::same(99.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for &(tab, icon, label) in tabs {
+                            let active = self.active_tab == tab;
+                            if nav_pill_button(ui, icon, label, active) {
+                                self.switch_tab(tab, ui.ctx());
                             }
                         }
                     });
                 });
+
+            // Right: Advanced Crown Pill, Latency + Active Status, Circular Volume Knob, Mute All, Pause
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let pause_lbl = if self.telemetry.running { "Pause" } else { "Resume" };
+                let pause_icon = if self.telemetry.running {
+                    VectorIcon::Pause
+                } else {
+                    VectorIcon::Play
+                };
+                if pill_chrome_button(
+                    ui,
+                    Some(pause_icon),
+                    pause_lbl,
+                    !self.telemetry.running,
+                    ACCENT_CYAN,
+                    "Space to toggle Pause / Resume engine",
+                ) {
+                    if self.telemetry.running {
+                        self.router.stop();
+                    } else {
+                        self.router.start();
+                    }
+                }
+
+                let mute_icon = if self.master_mute {
+                    VectorIcon::Mute
+                } else {
+                    VectorIcon::Unmute
+                };
+                if danger_toggle_button(
+                    ui,
+                    mute_icon,
+                    if self.master_mute { "Unmute All" } else { "Mute All" },
+                    self.master_mute,
+                    "Mute or unmute all connected speakers (shortcut: M)",
+                ) {
+                    self.router.set_master_mute(!self.master_mute);
+                }
+
+                // Rotary Circular Master Volume Ring Knob + Percentage Readout
+                let mut m_pct = (self.settings.master_volume.clamp(0.0, 1.0) * 100.0) as f32;
+                let (kv_chg, kv_stop) = master_volume_knob(ui, &mut m_pct, self.master_mute);
+                if kv_chg {
+                    self.settings.master_volume = (m_pct / 100.0) as f64;
+                    self.commit_settings(false);
+                }
+                if kv_stop {
+                    self.commit_settings(true);
+                }
+
+                // Compact status pill (emerald green dot when connected/running)
+                let conn_count = connected_physical_count(&self.telemetry, &self.settings);
+                let badge_delay_ms =
+                    compute_badge_delay_ms(&self.telemetry, &self.settings, conn_count);
+                let dot_col = if !self.telemetry.running || conn_count == 0 {
+                    TEXT_DIM
+                } else if self.telemetry.feedback_blocked || !self.telemetry.error.is_empty() {
+                    STATUS_RED
+                } else {
+                    STATUS_SUCCESS
+                };
+                let status_tip = if self.settings.show_technical_details {
+                    format!(
+                        "Status: {}\nConnected Speakers: {}\nSample Rate: {} Hz\nActive Delay: {:.1} ms (BT Software: {:.1} ms | HW Floor: {:.1} ms | Drift: {:+.1} ppm)",
+                        self.telemetry.status,
+                        conn_count,
+                        self.telemetry.sample_rate,
+                        badge_delay_ms,
+                        self.telemetry.bt_software_delay_ms,
+                        self.telemetry.bt_hardware_floor_ms,
+                        self.telemetry.drift_ppm,
+                    )
+                } else if !self.telemetry.sync_note.is_empty() {
+                    format!(
+                        "Connected Speakers: {}\nSync Delay: {:.1} ms\n{}",
+                        conn_count, badge_delay_ms, self.telemetry.sync_note
+                    )
+                } else {
+                    format!(
+                        "Connected Speakers: {}\nSync Delay: {:.1} ms",
+                        conn_count, badge_delay_ms
+                    )
+                };
+                let badge_resp = Frame::none()
+                    .fill(BG_CARD_LOW)
+                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                    .inner_margin(Margin::symmetric(12.0, 6.0))
+                    .rounding(Rounding::same(99.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:.1} ms  ·  {} active", badge_delay_ms, conn_count))
+                                    .size(11.8)
+                                    .family(FontFamily::Monospace)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 4.2_f32, dot_col);
+                        });
+                    })
+                    .response;
+                dark_tooltip(badge_resp, &status_tip);
+
+                if pill_chrome_button(
+                    ui,
+                    Some(VectorIcon::Crown),
+                    if self.show_advanced { "Simple View" } else { "Advanced" },
+                    self.show_advanced,
+                    ACCENT_AMBER,
+                    "Open Advanced Settings (role overrides, multi-Bluetooth, delays, EQ & Matrix) or return to Simple View",
+                ) {
+                    self.show_advanced = !self.show_advanced;
+                    if self.show_advanced {
+                        self.adv_draft_laptop_role = if self.settings.laptop_role_unlocked {
+                            self.settings.laptop_speaker_role
+                        } else {
+                            SpeakerRole::Center
+                        };
+                        self.adv_draft_multi_bt = self.settings.allow_multi_bt;
+                        self.switch_tab(NavTab::AdvancedSettings, ui.ctx());
+                    } else if matches!(
+                        self.active_tab,
+                        NavTab::AdvancedSettings | NavTab::SpeakersSync | NavTab::TuningEq
+                    ) {
+                        self.switch_tab(NavTab::Listen, ui.ctx());
+                    }
+                }
             });
+        });
     }
 
     fn render_warning_banner(&mut self, ui: &mut Ui) {
@@ -747,26 +829,35 @@ impl CenterStageApp {
             return;
         }
         Frame::none()
-            .fill(Color32::from_rgb(46, 31, 14))
-            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+            .fill(Color32::from_rgb(33, 23, 15))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(142, 92, 42)))
             .inner_margin(Margin::symmetric(14.0, 8.0))
-            .rounding(Rounding::same(10.0))
+            .rounding(Rounding::same(12.0))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let avail_w = ui.available_width();
+                let btn_reserve = 348.0_f32;
                 ui.horizontal(|ui| {
-                    paint_icon(ui, VectorIcon::Warning, Vec2::new(16.0, 16.0), ACCENT_AMBER);
-                    ui.add_space(6.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new(msg)
-                                .size(12.2)
-                                .color(Color32::from_rgb(254, 240, 199)),
-                        )
-                        .wrap(),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((avail_w - btn_reserve - 10.0).max(160.0), 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            paint_icon(ui, VectorIcon::Warning, Vec2::new(16.0, 16.0), ACCENT_AMBER);
+                            ui.add_space(6.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(msg)
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(245, 224, 194)),
+                                )
+                                .wrap(),
+                            );
+                        },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
-                            None,
+                            Some(VectorIcon::Refresh),
                             "Auto-Fix",
                             false,
                             ACCENT_AMBER,
@@ -781,17 +872,17 @@ impl CenterStageApp {
                             self.commit_settings(true);
                             self.show_toast("Reset device routing to Auto", false);
                         }
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
                             Some(VectorIcon::Speakers),
                             "Sound Output",
                             false,
                             ACCENT_CYAN,
-                            "Open Windows Sound settings to switch default output to your Bluetooth speaker for zero-echo live sync",
+                            "Open Windows Sound settings to inspect default output endpoint",
                         ) {
                             crate::core_audio::open_windows_sound_settings();
                         }
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
                             Some(VectorIcon::Unmute),
                             "Unmute Windows",
@@ -827,16 +918,16 @@ impl CenterStageApp {
         let any_bt = any_bt_connected(&self.telemetry, &self.settings, &self.devices);
         let two_rows = cards.len() >= 4;
 
-        // Top Hero Row: Left = Dynamic Spatial Speaker Stage (65%), Right = Dynamic Live Levels (35%)
+        // Top Hero Row: Left = Dynamic Spatial Speaker Stage (64%), Right = Dynamic Live Levels (36%)
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let gap = 14.0_f32;
-        let stage_w = ((avail_w - gap) * 0.65).max(440.0);
+        let stage_w = ((avail_w - gap) * 0.64).max(400.0);
         let meter_w = (avail_w - gap - stage_w).max(240.0);
         let hero_h = if two_rows {
-            (avail_h - 194.0).clamp(235.0, 325.0)
+            (avail_h - 188.0).clamp(235.0, 325.0)
         } else {
-            (avail_h - 194.0).clamp(220.0, 300.0)
+            (avail_h - 188.0).clamp(225.0, 300.0)
         };
 
         ui.add_space(2.0);
@@ -846,16 +937,14 @@ impl CenterStageApp {
                 studio_card(ui, |ui| {
                     ui.set_min_height((hero_h - 24.0).max(210.0));
                     ui.horizontal(|ui| {
+                        let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(bar_r, Rounding::same(1.5), ACCENT_CYAN);
+                        ui.add_space(2.0);
                         ui.label(
                             RichText::new("Speaker Stage")
-                                .size(14.0)
+                                .size(14.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("Active connected speakers only")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let live_badge = match self.telemetry.mode.as_str() {
@@ -864,15 +953,14 @@ impl CenterStageApp {
                                 _ => "Live Center-Fill",
                             };
                             Frame::none()
-                                .fill(BG_WELL)
-                                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                                .inner_margin(Margin::symmetric(8.0, 3.0))
-                                .rounding(Rounding::same(6.0))
+                                .fill(ACCENT_CYAN)
+                                .inner_margin(Margin::symmetric(12.0, 4.0))
+                                .rounding(Rounding::same(99.0))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(live_badge).size(11.0).color(ACCENT_CYAN));
+                                    ui.label(RichText::new(live_badge).size(11.3).strong().color(ON_PRIMARY));
                                 });
 
-                            // Single subtle Refresh icon button in Speaker Stage header
+                            // Circular Refresh icon button in Speaker Stage header
                             if icon_only_button(
                                 ui,
                                 VectorIcon::Refresh,
@@ -887,7 +975,7 @@ impl CenterStageApp {
                             }
                         });
                     });
-                    ui.add_space(if two_rows { 4.0 } else { 12.0 });
+                    ui.add_space(if two_rows { 6.0 } else { 12.0 });
 
                     self.render_interactive_speaker_stage(ui, &cards);
                 });
@@ -900,17 +988,26 @@ impl CenterStageApp {
                 studio_card(ui, |ui| {
                     ui.set_min_height((hero_h - 24.0).max(210.0));
                     ui.horizontal(|ui| {
+                        paint_icon(ui, VectorIcon::Bars, Vec2::new(14.0, 14.0), ACCENT_CYAN);
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new("Live Levels")
-                                .size(14.0)
+                                .size(14.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
+                            let st_dot = if self.telemetry.signal_detected {
+                                STATUS_SUCCESS
+                            } else {
+                                TEXT_DIM
+                            };
+                            ui.painter().circle_filled(dot_r.center(), 3.2_f32, st_dot);
                             if !self.telemetry.signal_detected {
                                 ui.label(
                                     RichText::new("No audio playing")
-                                        .size(11.5)
+                                        .size(11.3)
                                         .color(TEXT_MUTED),
                                 );
                             } else {
@@ -919,20 +1016,20 @@ impl CenterStageApp {
                                         "Center {:.0}%",
                                         self.telemetry.center_activity * 100.0
                                     ))
-                                    .size(11.5)
+                                    .size(11.3)
                                     .color(ACCENT_AMBER),
                                 );
                             }
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     meter_scale_ticks(ui);
                     ui.add_space(4.0);
 
                     let row_gap = match meters.len() {
-                        0..=3 => 12.0,
-                        4 => 7.0,
+                        0..=3 => 10.0,
+                        4 => 6.0,
                         _ => 2.5,
                     };
                     if meters.is_empty() && extra_active_speakers(&self.telemetry).is_empty() {
@@ -990,9 +1087,9 @@ impl CenterStageApp {
                     }
 
                     ui.add_space(8.0);
-                    // Clean Input activity strip: active channels bright, unused subtly dimmed
+                    // Clean Input activity strip: active channels warm gold, unused subtle warm taupe
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Input").size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new("Input:").size(10.5).color(TEXT_MUTED));
                         let src_names = ["FL", "FR", "FC", "LFE", "SL", "SR"];
                         let src_used = [
                             !self.telemetry.active_external_id.is_empty(),
@@ -1009,12 +1106,12 @@ impl CenterStageApp {
                             let col = if i == 2 { ACCENT_AMBER } else { ACCENT_CYAN };
                             ui.label(
                                 RichText::new(src_names[i])
-                                    .size(10.0)
+                                    .size(9.8)
                                     .color(if active_ch { TEXT_MUTED } else { TEXT_DIM }),
                             );
                             let (r, _) =
-                                ui.allocate_exact_size(Vec2::new(20.0, 5.0), Sense::hover());
-                            ui.painter().rect_filled(r, Rounding::same(2.5), BG_WELL);
+                                ui.allocate_exact_size(Vec2::new(15.0, 5.0), Sense::hover());
+                            ui.painter().rect_filled(r, Rounding::same(2.5), BG_CONTROL);
                             if pct > 0.005 {
                                 let f = Rect::from_min_size(
                                     r.min,
@@ -1026,13 +1123,13 @@ impl CenterStageApp {
                     });
 
                     if self.settings.show_technical_details {
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                         ui.label(
                             RichText::new(format!(
                                 "Buffer {:.1} ms  |  BT Drift {:+.0} ppm",
                                 self.telemetry.buffer_fill_ms, self.telemetry.drift_ppm
                             ))
-                            .size(11.0)
+                            .size(10.8)
                             .color(TEXT_MUTED),
                         );
                     }
@@ -1040,12 +1137,12 @@ impl CenterStageApp {
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
-        // Bottom Row: 3 Stitch Studio Sound Cards (Dialogue Boost · Listening Mode · Sync Preset)
+        // Bottom Row: 3 Studio Sound Cards (Dialogue Boost · Listening Mode · Sync Preset)
         let mut live_dirty = false;
         let mut persist_dirty = false;
-        let card_h = 136.0_f32;
+        let card_h = 142.0_f32;
 
         ui.columns(3, |cols| {
             // Card 1: Dialogue Boost (Toggle + Center Focus % + Natural / Clear / Strong)
@@ -1056,7 +1153,7 @@ impl CenterStageApp {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
                             RichText::new("Dialogue Boost")
-                                .size(13.5)
+                                .size(13.8)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
@@ -1088,7 +1185,7 @@ impl CenterStageApp {
                     &mut focus_pct,
                     0.0..=100.0,
                     65.0,
-                    ACCENT_AMBER,
+                    ACCENT_CYAN,
                     "Higher focus keeps side music on Front L/R speakers and pushes dialogue cleanly to Center.",
                     |v| format!("{:.0}%", v),
                 );
@@ -1109,11 +1206,15 @@ impl CenterStageApp {
                     2
                 };
                 ui.add_enabled_ui(self.settings.laptop_eq.enabled, |ui| {
-                    segmented_3(
+                    segmented_3_icons(
                         ui,
-                        ["Natural", "Clear", "Strong"],
+                        [
+                            (Some(VectorIcon::Leaf), "Natural"),
+                            (Some(VectorIcon::Waveform), "Clear"),
+                            (Some(VectorIcon::Bolt), "Strong"),
+                        ],
                         clarity_level,
-                        ACCENT_AMBER_CONTAINER,
+                        ACCENT_CYAN,
                         |idx| {
                             self.settings.laptop_eq.enabled = true;
                             match idx {
@@ -1144,7 +1245,7 @@ impl CenterStageApp {
                 ui.set_min_height(card_h);
                 ui.label(
                     RichText::new("Listening Mode")
-                        .size(13.5)
+                        .size(13.8)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -1162,9 +1263,13 @@ impl CenterStageApp {
                 } else {
                     0 // Movies
                 };
-                segmented_3(
+                segmented_3_icons(
                     ui,
-                    ["Movies", "Music", "Late Night"],
+                    [
+                        (Some(VectorIcon::Movie), "Movies"),
+                        (Some(VectorIcon::Music), "Music"),
+                        (Some(VectorIcon::Moon), "Late Night"),
+                    ],
                     quick_mode,
                     ACCENT_CYAN,
                     |idx| {
@@ -1213,7 +1318,7 @@ impl CenterStageApp {
                         persist_dirty = true;
                     },
                 );
-                ui.add_space(8.0);
+                ui.add_space(9.0);
                 let mode_note = match quick_mode {
                     0 => "Movies keeps voices anchored to Center while surround stays wide.",
                     1 => "Music widens stereo warmth smoothly across Front and Rear speakers.",
@@ -1227,7 +1332,7 @@ impl CenterStageApp {
                 ui.set_min_height(card_h);
                 ui.label(
                     RichText::new("Sync Preset")
-                        .size(13.5)
+                        .size(13.8)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -1247,9 +1352,13 @@ impl CenterStageApp {
                     "smooth" | "safe" => 2,
                     _ => 1,
                 };
-                segmented_3(
+                segmented_3_icons(
                     ui,
-                    ["Ultra-Low", "Balanced", "Smooth"],
+                    [
+                        (None, "Ultra-Low"),
+                        (None, "Balanced"),
+                        (Some(VectorIcon::Bolt), "Smooth"),
+                    ],
                     cur_lat,
                     ACCENT_CYAN,
                     |idx| {
@@ -1261,7 +1370,7 @@ impl CenterStageApp {
                         persist_dirty = true;
                     },
                 );
-                ui.add_space(8.0);
+                ui.add_space(9.0);
                 let sync_note = match cur_lat {
                     0 => "Ultra-Low minimizes buffer delay for tightest video lip-sync.",
                     1 => "Balanced holds tight video sync with zero Bluetooth dropouts.",
@@ -1535,35 +1644,42 @@ impl CenterStageApp {
 
         // 1) Always-visible safety warning banner
         Frame::none()
-            .fill(Color32::from_rgb(48, 30, 14))
-            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
-            .inner_margin(Margin::symmetric(14.0, 10.0))
-            .rounding(Rounding::same(10.0))
+            .fill(Color32::from_rgb(33, 23, 15))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(142, 92, 42)))
+            .inner_margin(Margin::symmetric(16.0, 10.0))
+            .rounding(Rounding::same(12.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let avail_w = ui.available_width();
                 ui.horizontal(|ui| {
-                    paint_icon(ui, VectorIcon::Warning, Vec2::new(18.0, 18.0), ACCENT_AMBER);
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Advanced Override Warning")
-                                .size(13.5)
-                                .strong()
-                                .color(ACCENT_AMBER),
-                        );
-                        ui.add(
-                            Label::new(
-                                RichText::new("Changing Laptop Speaker from Center, limiting multi-Bluetooth, or overriding delays & matrix may cause noticeable latency, echo, out-of-sync audio, or instability.")
-                                    .size(11.8)
-                                    .color(Color32::from_rgb(254, 240, 199)),
-                            )
-                            .wrap(),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((avail_w - 196.0).max(180.0), 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            paint_icon(ui, VectorIcon::Warning, Vec2::new(18.0, 18.0), ACCENT_AMBER);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Advanced Override Warning")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(ACCENT_AMBER),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("Changing Laptop Speaker from Center, limiting multi-Bluetooth, or overriding delays & matrix may cause noticeable latency, echo, out-of-sync audio, or instability.")
+                                            .size(11.8)
+                                            .color(Color32::from_rgb(245, 224, 194)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
-                            None,
+                            Some(VectorIcon::Refresh),
                             "Restore Recommended",
                             false,
                             ACCENT_CYAN,
@@ -1587,7 +1703,7 @@ impl CenterStageApp {
         // 2) Confirmation checkpoint when pending risky overrides change locked/safe behavior
         if draft_differs {
             Frame::none()
-                .fill(Color32::from_rgb(42, 24, 20))
+                .fill(Color32::from_rgb(38, 22, 16))
                 .stroke(Stroke::new(1.5_f32, ACCENT_AMBER))
                 .inner_margin(Margin::symmetric(14.0, 10.0))
                 .rounding(Rounding::same(10.0))
@@ -2671,10 +2787,10 @@ impl CenterStageApp {
                 );
                 if ms.channels >= 6 {
                     Frame::none()
-                        .fill(Color32::from_rgb(48, 34, 12))
+                        .fill(Color32::from_rgb(44, 30, 16))
                         .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
                         .inner_margin(Margin::symmetric(8.0, 2.0))
-                        .rounding(Rounding::same(6.0))
+                        .rounding(Rounding::same(99.0))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(if ms.channels >= 8 { "7.1 DISCRETE" } else { "5.1 DISCRETE" })
@@ -2726,7 +2842,7 @@ impl CenterStageApp {
             } else if !ms.error.is_empty() {
                 ui.add_space(8.0);
                 Frame::none()
-                    .fill(Color32::from_rgb(42, 22, 28))
+                    .fill(Color32::from_rgb(38, 22, 20))
                     .stroke(Stroke::new(1.0_f32, STATUS_RED.linear_multiply(0.75)))
                     .inner_margin(Margin::symmetric(12.0, 8.0))
                     .rounding(Rounding::same(9.0))
@@ -3120,7 +3236,7 @@ impl CenterStageApp {
                                 let mut pct = (*v * 100.0) as f32;
                                 let is_active = pct > 0.5;
                                 let cell_bg = if is_active {
-                                    Color32::from_rgb(20, 48, 56)
+                                    Color32::from_rgb(48, 37, 25)
                                 } else {
                                     BG_WELL
                                 };
@@ -3215,52 +3331,59 @@ impl CenterStageApp {
             .inner_margin(Margin::symmetric(16.0, 12.0))
             .rounding(Rounding::same(12.0))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let avail_w = ui.available_width();
+                let btn_reserve = if st.running { 195.0_f32 } else { 225.0_f32 };
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("30-Second Full Test & Auto-Sync")
-                                    .size(14.8)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.add_space(6.0);
-                            let (badge_txt, badge_col) = match st.phase.as_str() {
-                                "freq" => ("Frequency Sweep", ACCENT_CYAN),
-                                "latency" => ("Latency Rounds", ACCENT_AMBER),
-                                "adjust" => ("Auto-Adjusting", ACCENT_AMBER),
-                                "verify" => ("Sync Verify", STATUS_SUCCESS),
-                                "done" => ("Synced", STATUS_SUCCESS),
-                                _ => ("Ready", TEXT_DIM),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((avail_w - btn_reserve - 10.0).max(200.0), 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("30-Second Full Test & Auto-Sync")
+                                        .size(14.8)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(6.0);
+                                let (badge_txt, badge_col) = match st.phase.as_str() {
+                                    "freq" => ("Frequency Sweep", ACCENT_CYAN),
+                                    "latency" => ("Latency Rounds", ACCENT_AMBER),
+                                    "adjust" => ("Auto-Adjusting", ACCENT_AMBER),
+                                    "verify" => ("Sync Verify", STATUS_SUCCESS),
+                                    "done" => ("Synced", STATUS_SUCCESS),
+                                    _ => ("Ready", TEXT_DIM),
+                                };
+                                Frame::none()
+                                    .fill(badge_col.linear_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, badge_col.linear_multiply(0.55)))
+                                    .inner_margin(Margin::symmetric(8.0, 2.0))
+                                    .rounding(Rounding::same(99.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge_txt).size(10.5).strong().color(badge_col));
+                                    });
+                            });
+                            let sub_txt = if !st.error.is_empty() {
+                                st.error.clone()
+                            } else if st.running {
+                                st.phase_label.clone()
+                            } else if st.completed && !st.summary.is_empty() {
+                                st.summary.clone()
+                            } else {
+                                "Plays tone sweeps on every assigned channel, measures live Hz & 5 uninterrupted Bluetooth latency rounds, auto-adjusts offsets/buffer, and plays a synced lock chime.".to_string()
                             };
-                            Frame::none()
-                                .fill(badge_col.linear_multiply(0.14))
-                                .stroke(Stroke::new(1.0_f32, badge_col.linear_multiply(0.55)))
-                                .inner_margin(Margin::symmetric(8.0, 2.0))
-                                .rounding(Rounding::same(99.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(badge_txt).size(10.5).strong().color(badge_col));
-                                });
-                        });
-                        let sub_txt = if !st.error.is_empty() {
-                            st.error.clone()
-                        } else if st.running {
-                            st.phase_label.clone()
-                        } else if st.completed && !st.summary.is_empty() {
-                            st.summary.clone()
-                        } else {
-                            "Plays tone sweeps on every assigned channel, measures live Hz & 5 uninterrupted Bluetooth latency rounds, auto-adjusts offsets/buffer, and plays a synced lock chime.".to_string()
-                        };
-                        ui.add(
-                            Label::new(
-                                RichText::new(sub_txt)
-                                    .size(11.3)
-                                    .color(if !st.error.is_empty() { STATUS_RED } else { TEXT_MUTED }),
-                            )
-                            .wrap(),
-                        );
-                    });
+                            ui.add(
+                                Label::new(
+                                    RichText::new(sub_txt)
+                                        .size(11.3)
+                                        .color(if !st.error.is_empty() { STATUS_RED } else { TEXT_MUTED }),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if st.running {
                             if action_button(
@@ -3384,52 +3507,42 @@ impl CenterStageApp {
                         kpi(&mut cols[3], "SYNC LATENCY", l_val, l_sub, ACCENT_AMBER);
                     });
 
-                    // Dynamic channel sweep results row
+                    // Dynamic channel sweep results row (width-safe flex wrapping, zero char-by-char squish)
                     if !st.channel_results.is_empty() {
                         ui.add_space(7.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                            for r in &st.channel_results {
-                                let c = if r.passed { STATUS_SUCCESS } else { ACCENT_AMBER };
-                                Frame::none()
-                                    .fill(c.linear_multiply(0.10))
-                                    .stroke(Stroke::new(1.0_f32, c.linear_multiply(0.45)))
-                                    .inner_margin(Margin::symmetric(8.0, 3.0))
-                                    .rounding(Rounding::same(7.0))
-                                    .show(ui, |ui| {
-                                        let txt = if st.used_mic {
-                                            format!("{} · {:.0}→{:.0}Hz · {:.0}dB", r.channel_label, r.target_hz, r.measured_hz, r.snr_db)
-                                        } else {
-                                            format!("{} · {:.0}Hz · {}g", r.channel_label, r.target_hz, r.bt_glitches)
-                                        };
-                                        ui.label(RichText::new(txt).size(10.3).family(FontFamily::Monospace).color(TEXT_PRIMARY));
-                                    });
-                            }
-                        });
+                        let chips: Vec<(String, Color32, Color32, Color32)> = st
+                            .channel_results
+                            .iter()
+                            .map(|r| {
+                                let c = if r.passed { ACCENT_CYAN } else { ACCENT_AMBER };
+                                let txt = if st.used_mic {
+                                    format!("{} · {:.0}->{:.0}Hz · {:.0}dB", r.channel_label, r.target_hz, r.measured_hz, r.snr_db)
+                                } else {
+                                    format!("{} · {:.0}Hz · {}g", r.channel_label, r.target_hz, r.bt_glitches)
+                                };
+                                (txt, c.linear_multiply(0.11), c.linear_multiply(0.48), TEXT_PRIMARY)
+                            })
+                            .collect();
+                        render_flex_chips(ui, &chips, 10.3, 24.0);
                     }
 
                     // Latency rounds strip
                     if !st.latency_rounds.is_empty() {
                         ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                            for lr in &st.latency_rounds {
+                        let round_chips: Vec<(String, Color32, Color32, Color32)> = st
+                            .latency_rounds
+                            .iter()
+                            .map(|lr| {
                                 let c = if lr.valid { ACCENT_AMBER } else { TEXT_DIM };
-                                Frame::none()
-                                    .fill(BG_CARD_LOW)
-                                    .stroke(Stroke::new(1.0_f32, c.linear_multiply(0.5)))
-                                    .inner_margin(Margin::symmetric(8.0, 2.5))
-                                    .rounding(Rounding::same(6.0))
-                                    .show(ui, |ui| {
-                                        let txt = if lr.valid {
-                                            format!("R{}: {:.1}ms (air +{:.1}ms)", lr.round, lr.diff_ms, lr.extra_air_ms)
-                                        } else {
-                                            format!("R{}: missed", lr.round)
-                                        };
-                                        ui.label(RichText::new(txt).size(10.2).family(FontFamily::Monospace).color(c));
-                                    });
-                            }
-                        });
+                                let txt = if lr.valid {
+                                    format!("R{}: {:.1}ms (air +{:.1}ms)", lr.round, lr.diff_ms, lr.extra_air_ms)
+                                } else {
+                                    format!("R{}: missed", lr.round)
+                                };
+                                (txt, BG_CARD_LOW, c.linear_multiply(0.55), c)
+                            })
+                            .collect();
+                        render_flex_chips(ui, &round_chips, 10.2, 22.0);
                     }
 
                     // Applied auto-adjustments banner
@@ -4206,7 +4319,7 @@ impl CenterStageApp {
 
     fn render_media_helper_checkpoint(&mut self, ui: &mut Ui, file_path: &str) {
         Frame::none()
-            .fill(Color32::from_rgb(24, 30, 40))
+            .fill(Color32::from_rgb(28, 23, 19))
             .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.75)))
             .inner_margin(Margin::same(14.0))
             .rounding(Rounding::same(11.0))
@@ -4350,7 +4463,7 @@ impl CenterStageApp {
         };
 
         Frame::none()
-            .fill(Color32::from_rgb(22, 29, 39))
+            .fill(Color32::from_rgb(26, 22, 18))
             .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.85)))
             .inner_margin(Margin::symmetric(14.0, 10.0))
             .rounding(Rounding::same(10.0))
@@ -4481,8 +4594,8 @@ impl CenterStageApp {
         let conn_count = connected_physical_count(&self.telemetry, &self.settings);
 
         Frame::none()
-            .fill(Color32::from_rgb(20, 24, 31))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 64)))
+            .fill(Color32::from_rgb(24, 21, 18))
+            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
             .inner_margin(Margin::same(if is_full_onboarding { 24.0 } else { 14.0 }))
             .rounding(Rounding::same(14.0))
             .shadow(Shadow {
@@ -4573,7 +4686,7 @@ impl CenterStageApp {
                         "3. Test & Sync Audio",
                         "Play real speaker test chimes and align timing across your connected outputs.",
                         "Open Test & Sync",
-                        Color32::from_rgb(20, 184, 166),
+                        STATUS_SUCCESS,
                     ) {
                         self.show_welcome_onboarding = false;
                         self.settings.device_configured = true;
@@ -4589,21 +4702,23 @@ impl CenterStageApp {
         Frame::none()
             .fill(BG_CARD_LOW)
             .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-            .inner_margin(Margin::symmetric(14.0, 7.0))
-            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(16.0, 8.0))
+            .rounding(Rounding::same(12.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let saved_col = if self.save_status == "All changes saved" {
-                        STATUS_SUCCESS
+                        ACCENT_CYAN
                     } else {
                         ACCENT_AMBER
                     };
-                    ui.label(RichText::new(&self.save_status).size(11.5).color(saved_col));
+                    paint_icon(ui, VectorIcon::Check, Vec2::new(14.0, 14.0), saved_col);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&self.save_status).size(11.5).color(TEXT_PRIMARY));
 
                     if !self.device_setup.laptop.manufacturer.is_empty()
                         || !self.device_setup.laptop.os_name.is_empty()
                     {
-                        ui.label(RichText::new("·").size(11.5).color(TEXT_DIM));
+                        ui.label(RichText::new("|").size(11.5).color(TEXT_DIM));
                         let sys_str = if self.device_setup.laptop.manufacturer.is_empty() {
                             self.device_setup.laptop.os_name.clone()
                         } else {
@@ -4615,7 +4730,7 @@ impl CenterStageApp {
                         };
                         ui.label(RichText::new(sys_str).size(11.5).color(TEXT_MUTED));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
 
                     if info_icon_button(ui, self.show_about, "About CenterStage Audio & settings file location") {
                         self.show_about = !self.show_about;
@@ -4623,7 +4738,7 @@ impl CenterStageApp {
                     if self.show_about {
                         let info_txt = if self.settings.show_technical_details {
                             format!(
-                                "Saved in {} | 100% Native Rust | Zero Windows driver or registry changes",
+                                "Saved in {} | 100% Native Rust | User-mode WASAPI audio routing",
                                 self.store.file_path_str()
                             )
                         } else {
@@ -4633,20 +4748,21 @@ impl CenterStageApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if pill_chrome_button(
                             ui,
-                            None,
+                            Some(VectorIcon::Refresh),
                             "Reset Defaults",
                             matches!(self.pending_action, Some(PendingReviewAction::ResetDefaults)),
-                            TEXT_MUTED,
+                            ACCENT_AMBER,
                             "Review and restore all audio tuning back to clean defaults",
                         ) {
                             self.pending_action = Some(PendingReviewAction::ResetDefaults);
                         }
 
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
-                            Some(VectorIcon::Speakers),
+                            Some(VectorIcon::Refresh),
                             "Reconfigure Speakers",
                             false,
                             ACCENT_CYAN,
@@ -4658,9 +4774,9 @@ impl CenterStageApp {
                             self.device_setup.open_reconfigure(&self.settings, &self.devices);
                         }
 
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
-                            Some(VectorIcon::Listen),
+                            Some(VectorIcon::User),
                             &format!("Profile: {}", self.settings.layout_profile.short_label()),
                             false,
                             ACCENT_AMBER,
@@ -4672,16 +4788,16 @@ impl CenterStageApp {
                             self.profile_picker.open(&self.settings, &self.devices);
                         }
 
-                        if action_button(
+                        if pill_chrome_button(
                             ui,
-                            Some(VectorIcon::Sliders),
+                            Some(VectorIcon::Gear),
                             if self.settings.show_technical_details {
                                 "Hide Technical"
                             } else {
                                 "Technical Details"
                             },
                             self.settings.show_technical_details,
-                            STATUS_SUCCESS,
+                            ACCENT_CYAN,
                             "Show or hide engineering telemetry (Buffer, Drift ppm, Sample Rate, Matrix)",
                         ) {
                             self.settings.show_technical_details = !self.settings.show_technical_details;
@@ -5110,16 +5226,34 @@ impl eframe::App for CenterStageApp {
             return;
         }
 
+        let show_sidebar = ctx.screen_rect().width() >= 920.0;
+        if show_sidebar {
+            egui::SidePanel::left("studio_nav_sidebar")
+                .resizable(false)
+                .exact_width(164.0)
+                .frame(
+                    Frame::none()
+                        .fill(BG_SIDEBAR)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::symmetric(12.0, 12.0)),
+                )
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(main_alpha);
+                    self.render_sidebar(ui);
+                });
+        }
+
         egui::TopBottomPanel::top("main_top_panel")
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(12.0, 8.0)))
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 9.0)))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.multiply_opacity(main_alpha);
-                self.render_top_bar(ui);
+                self.render_top_bar(ui, !show_sidebar);
             });
 
         egui::TopBottomPanel::bottom("main_bottom_panel")
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(12.0, 6.0)))
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 7.0)))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.multiply_opacity(main_alpha);
@@ -5127,7 +5261,7 @@ impl eframe::App for CenterStageApp {
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(12.0, 6.0)))
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 6.0)))
             .show(ctx, |ui| {
                 if main_slide > 0.1 {
                     ui.add_space(main_slide);
@@ -5157,9 +5291,9 @@ impl eframe::App for CenterStageApp {
                 .show(ctx, |ui| {
                     Frame::none()
                         .fill(if is_err {
-                            Color32::from_rgb(56, 20, 28)
+                            Color32::from_rgb(44, 21, 20)
                         } else {
-                            Color32::from_rgb(20, 34, 42)
+                            Color32::from_rgb(28, 23, 19)
                         })
                         .stroke(Stroke::new(
                             1.0_f32,
@@ -5208,13 +5342,13 @@ fn apply_studio_theme(ctx: &egui::Context) {
     visuals.widgets.open.weak_bg_fill = BG_CARD_LOW;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgb(24, 52, 76);
+    visuals.selection.bg_fill = Color32::from_rgb(66, 51, 35);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.popup_shadow = Shadow {
         offset: Vec2::new(0.0, 8.0),
         blur: 18.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(120),
+        color: Color32::from_black_alpha(145),
     };
     ctx.set_visuals(visuals);
 
@@ -5231,7 +5365,7 @@ pub(crate) fn dark_tooltip(resp: egui::Response, text: &str) {
     }
     resp.on_hover_ui(|ui| {
         Frame::none()
-            .fill(Color32::from_rgb(19, 24, 32))
+            .fill(Color32::from_rgb(24, 21, 18))
             .stroke(Stroke::new(1.0_f32, BORDER_LINE))
             .inner_margin(Margin::symmetric(10.0, 6.0))
             .rounding(Rounding::same(8.0))
@@ -5250,13 +5384,13 @@ pub(crate) fn dark_combo_scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -
         v.widgets.inactive.bg_fill = BG_CONTROL;
         v.widgets.inactive.weak_bg_fill = BG_CONTROL;
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(34, 42, 54);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 42, 54);
+        v.widgets.hovered.bg_fill = BG_HOVER;
+        v.widgets.hovered.weak_bg_fill = BG_HOVER;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-        v.widgets.open.bg_fill = Color32::from_rgb(24, 34, 46);
-        v.widgets.open.weak_bg_fill = Color32::from_rgb(24, 34, 46);
+        v.widgets.open.bg_fill = BG_SUBCARD;
+        v.widgets.open.weak_bg_fill = BG_SUBCARD;
         v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-        v.selection.bg_fill = Color32::from_rgb(20, 52, 64);
+        v.selection.bg_fill = Color32::from_rgb(66, 51, 35);
         v.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
         add(ui)
     })
@@ -5269,22 +5403,212 @@ pub(crate) fn dark_select_item(ui: &mut Ui, selected: bool, label: &str) -> bool
     resp.clicked()
 }
 
+/// Renders single-line pills across clean wrapped horizontal rows, preventing egui's
+/// `horizontal_wrapped` from squeezing the last item on a row into a vertical character stack.
+fn render_flex_chips(
+    ui: &mut Ui,
+    chips: &[(String, Color32, Color32, Color32)],
+    font_size: f32,
+    chip_h: f32,
+) {
+    if chips.is_empty() {
+        return;
+    }
+    let avail_w = ui.available_width().max(120.0);
+    let gap_x = 6.0_f32;
+    let gap_y = 5.0_f32;
+    let font = FontId::monospace(font_size);
+
+    let measured: Vec<(egui::Galley, f32, Color32, Color32, Color32)> = chips
+        .iter()
+        .map(|(txt, bg, border, fg)| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(txt.clone(), font.clone(), *fg);
+            let w = (galley.size().x + 16.0).min(avail_w);
+            ((*galley).clone(), w, *bg, *border, *fg)
+        })
+        .collect();
+
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur_row: Vec<usize> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    for (idx, (_, w, _, _, _)) in measured.iter().enumerate() {
+        let needed = if cur_row.is_empty() { *w } else { gap_x + *w };
+        if !cur_row.is_empty() && cur_w + needed > avail_w {
+            rows.push(cur_row);
+            cur_row = vec![idx];
+            cur_w = *w;
+        } else {
+            cur_w += needed;
+            cur_row.push(idx);
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = gap_y;
+        for row in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap_x;
+                for idx in row {
+                    let (ref g, w, bg, border, fg) = measured[idx];
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, chip_h), Sense::hover());
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, Rounding::same(8.0), bg);
+                    p.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
+                    let tx = rect.left() + 8.0;
+                    let ty = rect.center().y - g.size().y * 0.5;
+                    p.galley(Pos2::new(tx, ty), Arc::new(g.clone()), fg);
+                }
+            });
+        }
+    });
+}
+
 pub(crate) fn studio_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::none()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-        .inner_margin(Margin::same(12.0))
-        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::same(13.0))
+        .rounding(Rounding::same(14.0))
         .show(ui, add_contents);
 }
 
+pub(crate) fn paint_ambient_silk_waves(p: egui::Painter, rect: Rect, lower_left_corner: bool) {
+    if rect.width() < 24.0 || rect.height() < 24.0 {
+        return;
+    }
+    let steps = 40usize;
+    for ribbon in 0..7 {
+        let rf = ribbon as f32;
+        let base_a = if ribbon % 2 == 0 { 16.0 } else { 10.0 };
+        let half_w = (12.0 - rf * 0.9).max(3.0);
+        let mut mesh = egui::Mesh::default();
+        let pt_at = |t: f32| -> Pos2 {
+            if lower_left_corner {
+                let x = rect.left() - 6.0 + t * (rect.width() + 14.0);
+                let base_y = rect.bottom() - rect.height() * (0.34 - rf * 0.032);
+                let wave = (t * 3.1 + rf * 0.26).sin() * 24.0 + t * 52.0;
+                Pos2::new(x, base_y + wave)
+            } else {
+                let x = rect.center().x - rect.width() * 0.24 + t * rect.width() * 0.50;
+                let base_y = rect.top() + 8.0 + rf * 4.2;
+                let wave = (t * 3.6 + rf * 0.28).sin() * 14.0 - t * 6.0;
+                Pos2::new(x, base_y + wave)
+            }
+        };
+
+        let pts: Vec<Pos2> = (0..=steps).map(|i| pt_at((i as f32) / (steps as f32))).collect();
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let env = (t * std::f32::consts::PI).sin().powi(2);
+            let alpha = (base_a * env).round() as u8;
+            let cur = pts[i];
+            let prev = pts[i.saturating_sub(1)];
+            let next = pts[(i + 1).min(steps)];
+            let dir = (next - prev).normalized();
+            let norm = Vec2::new(-dir.y, dir.x);
+            let hw = half_w * (0.4 + 0.6 * env);
+            let col = if ribbon % 3 == 0 {
+                Color32::from_rgba_unmultiplied(234, 200, 158, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(178, 134, 90, alpha)
+            };
+            let zero_edge = Color32::TRANSPARENT;
+            // 3-vertex cross section (outer transparent -> center silk -> outer transparent) for soft feathering
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: cur + norm * hw,
+                uv: egui::epaint::WHITE_UV,
+                color: zero_edge,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: cur,
+                uv: egui::epaint::WHITE_UV,
+                color: col,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: cur - norm * hw,
+                uv: egui::epaint::WHITE_UV,
+                color: zero_edge,
+            });
+            if i < steps {
+                let b = (i as u32) * 3;
+                // upper feathered band
+                mesh.add_triangle(b, b + 1, b + 3);
+                mesh.add_triangle(b + 1, b + 4, b + 3);
+                // lower feathered band
+                mesh.add_triangle(b + 1, b + 2, b + 4);
+                mesh.add_triangle(b + 2, b + 5, b + 4);
+            }
+        }
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+fn sidebar_nav_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let fill = if active {
+        ACCENT_CYAN
+    } else if resp.hovered() {
+        Color32::from_rgb(32, 27, 23)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active { ON_PRIMARY } else { TEXT_PRIMARY };
+    let ic_col = if active { ON_PRIMARY } else { TEXT_MUTED };
+    ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
+    if !active && resp.hovered() {
+        ui.painter()
+            .rect_stroke(rect, Rounding::same(9.0), Stroke::new(1.0_f32, BORDER_LINE));
+    }
+    let ir = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::new(14.0, 14.0));
+    draw_vector_icon(ui.painter(), icon, ir, ic_col);
+    ui.painter().text(
+        Pos2::new(ir.right() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.8),
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn sidebar_util_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let bg = if active {
+        BG_CONTROL
+    } else if resp.hovered() {
+        Color32::from_rgb(29, 24, 20)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
+    let col = if active || resp.hovered() { ACCENT_CYAN } else { TEXT_MUTED };
+    let ir = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::new(13.0, 13.0));
+    draw_vector_icon(ui.painter(), icon, ir, col);
+    ui.painter().text(
+        Pos2::new(ir.right() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.2),
+        if active { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 fn nav_pill_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool) -> bool {
-    let text_col = if active { ON_PRIMARY } else { TEXT_MUTED };
+    let text_col = if active { ON_PRIMARY } else { TEXT_PRIMARY };
+    let ic_col = if active { ON_PRIMARY } else { TEXT_MUTED };
     let font = FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, text_col);
-    let w = 14.0 + 6.0 + galley.size().x + 20.0;
+    let w = 14.0 + 6.0 + galley.size().x + 22.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
 
     let fill = if active {
@@ -5294,20 +5618,136 @@ fn nav_pill_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool) -> 
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    ui.painter().rect_filled(rect, Rounding::same(99.0), fill);
     if resp.has_focus() {
         ui.painter()
-            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.5_f32, ACCENT_CYAN));
+            .rect_stroke(rect, Rounding::same(99.0), Stroke::new(1.5_f32, ACCENT_CYAN));
     }
 
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Pos2::new(rect.left() + 18.0, rect.center().y),
         Vec2::new(13.0, 13.0),
     );
-    draw_vector_icon(ui.painter(), icon, icon_rect, text_col);
+    draw_vector_icon(ui.painter(), icon, icon_rect, ic_col);
     let text_pos = Pos2::new(icon_rect.right() + 6.0, rect.center().y - galley.size().y * 0.5);
     ui.painter().galley(text_pos, galley, text_col);
-    resp.clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn master_volume_knob(ui: &mut Ui, pct: &mut f32, muted: bool) -> (bool, bool) {
+    let mut changed = false;
+    let mut stopped = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let lbl_col = if muted { STATUS_RED } else { TEXT_PRIMARY };
+        let pct_resp = ui.label(
+            RichText::new(format!("{:.0}%", *pct))
+                .size(12.0)
+                .strong()
+                .family(FontFamily::Monospace)
+                .color(lbl_col),
+        );
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click_and_drag());
+        if resp.double_clicked() {
+            *pct = 100.0;
+            changed = true;
+            stopped = true;
+        } else if resp.dragged() {
+            let delta = resp.drag_delta();
+            let d = (-delta.y + delta.x) * 0.7;
+            *pct = (*pct + d).clamp(0.0, 100.0);
+            changed = true;
+        }
+        if resp.drag_stopped() {
+            stopped = true;
+        }
+        if resp.hovered() {
+            let scroll = ui.ctx().input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                *pct = (*pct + scroll.signum() * 4.0).clamp(0.0, 100.0);
+                changed = true;
+                stopped = true;
+            }
+        }
+
+        let c = rect.center();
+        let rad = 11.5_f32;
+        let p = ui.painter();
+        p.circle_filled(c, rad + 1.0, BG_CARD_LOW);
+        p.circle_stroke(c, rad, Stroke::new(2.2_f32, Color32::from_rgb(56, 48, 41)));
+
+        let norm = (*pct / 100.0).clamp(0.0, 1.0);
+        let arc_col = if muted { STATUS_RED } else { ACCENT_CYAN };
+        if norm > 0.01 {
+            let segs = ((norm * 28.0).ceil() as usize).max(2);
+            let a0 = -std::f32::consts::FRAC_PI_2;
+            let sweep = norm * std::f32::consts::TAU;
+            let pts: Vec<Pos2> = (0..=segs)
+                .map(|i| {
+                    let a = a0 + sweep * (i as f32) / (segs as f32);
+                    Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad)
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(2.4_f32, arc_col)));
+        }
+        if resp.hovered() || resp.dragged() {
+            p.circle_stroke(c, rad + 2.5, Stroke::new(1.0_f32, arc_col.linear_multiply(0.5)));
+        }
+        dark_tooltip(
+            resp.union(pct_resp),
+            "Master Volume: drag up/down or scroll to adjust (double-click to reset to 100%)",
+        );
+    });
+
+    (changed, stopped)
+}
+
+fn pill_chrome_button(
+    ui: &mut Ui,
+    icon: Option<VectorIcon>,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    tooltip: &str,
+) -> bool {
+    let text_col = if active { ON_PRIMARY } else { TEXT_PRIMARY };
+    let ic_col = if active { ON_PRIMARY } else { accent };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.8), text_col);
+    let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
+    let w = icon_space + galley.size().x + 24.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+
+    let fill = if active {
+        accent
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        BG_CARD_LOW
+    };
+    let border = if active || resp.hovered() { accent } else { BORDER_LINE };
+    ui.painter().rect_filled(rect, Rounding::same(99.0), fill);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(99.0), Stroke::new(1.0_f32, border));
+
+    let mut x = rect.left() + 12.0;
+    if let Some(ic) = icon {
+        let ir = Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::new(12.5, 12.5));
+        draw_vector_icon(ui.painter(), ic, ir, ic_col);
+        x += 18.0;
+    }
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let clicked = resp.clicked();
+    dark_tooltip(resp, tooltip);
+    clicked
 }
 
 pub(crate) fn action_button(
@@ -5371,30 +5811,18 @@ fn primary_button_wide(
     label: &str,
     accent: Color32,
 ) -> bool {
-    let fg = if accent == ACCENT_AMBER || accent == ACCENT_AMBER_CONTAINER {
-        Color32::from_rgb(60, 28, 0)
-    } else {
-        ON_PRIMARY
-    };
+    let fg = ON_PRIMARY;
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
     let fill = if resp.hovered() {
-        if accent == ACCENT_CYAN {
-            Color32::from_rgb(49, 152, 220)
-        } else {
-            accent.linear_multiply(1.08)
-        }
+        accent.linear_multiply(1.08)
     } else {
         accent
     };
-    let text_c = if resp.hovered() && accent == ACCENT_CYAN {
-        Color32::from_rgb(0, 21, 36)
-    } else {
-        fg
-    };
-    ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    let text_c = fg;
+    ui.painter().rect_filled(rect, Rounding::same(99.0), fill);
     let content_w = if icon.is_some() { 18.0 } else { 0.0 } + galley.size().x;
     let mut x = rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
@@ -5420,20 +5848,20 @@ fn danger_toggle_button(
     let text_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_col);
-    let w = 18.0 + galley.size().x + 22.0;
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.8), text_col);
+    let w = 18.0 + galley.size().x + 24.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let fill = if active {
         STATUS_RED
     } else if resp.hovered() {
-        Color32::from_rgb(48, 28, 36)
+        Color32::from_rgb(48, 28, 26)
     } else {
-        BG_CONTROL
+        BG_CARD_LOW
     };
     let border = if active || resp.hovered() { STATUS_RED } else { BORDER_LINE };
-    ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    ui.painter().rect_filled(rect, Rounding::same(99.0), fill);
     ui.painter()
-        .rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
+        .rect_stroke(rect, Rounding::same(99.0), Stroke::new(1.0_f32, border));
     let ir = Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::new(12.0, 12.0));
     draw_vector_icon(ui.painter(), icon, ir, text_col);
     ui.painter().galley(
@@ -5448,16 +5876,16 @@ fn danger_toggle_button(
 }
 
 fn icon_only_button(ui: &mut Ui, icon: VectorIcon, tooltip: &str, accent: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let fill = if resp.hovered() {
         BG_CONTROL
     } else {
-        BG_WELL
+        BG_CARD_LOW
     };
     let border = if resp.hovered() { accent } else { BORDER_LINE };
-    ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    ui.painter().circle_filled(rect.center(), 13.5_f32, fill);
     ui.painter()
-        .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+        .circle_stroke(rect.center(), 13.5_f32, Stroke::new(1.0_f32, border));
     draw_vector_icon(
         ui.painter(),
         icon,
@@ -5482,23 +5910,23 @@ fn info_icon_button(ui: &mut Ui, active: bool, tooltip: &str) -> bool {
 }
 
 fn toggle_switch(ui: &mut Ui, id_salt: &str, val: &mut bool, accent: Color32, tooltip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
     let anim = ui.ctx().animate_bool(Id::new(id_salt), *val);
     let track_bg = if *val {
-        accent.linear_multiply(0.85)
+        Color32::from_rgb(220, 180, 130)
     } else {
         BG_CONTROL
     };
-    let track_rect = Rect::from_center_size(rect.center(), Vec2::new(36.0, 20.0));
-    ui.painter().rect_filled(track_rect, Rounding::same(10.0), track_bg);
+    let track_rect = Rect::from_center_size(rect.center(), Vec2::new(38.0, 21.0));
+    ui.painter().rect_filled(track_rect, Rounding::same(10.5), track_bg);
     ui.painter().rect_stroke(
         track_rect,
-        Rounding::same(10.0),
+        Rounding::same(10.5),
         Stroke::new(1.0_f32, if resp.hovered() { accent } else { BORDER_LINE }),
     );
-    let knob_x = egui::lerp((track_rect.left() + 10.0)..=(track_rect.right() - 10.0), anim);
+    let knob_x = egui::lerp((track_rect.left() + 10.5)..=(track_rect.right() - 10.5), anim);
     ui.painter()
-        .circle_filled(Pos2::new(knob_x, track_rect.center().y), 7.0_f32, TEXT_PRIMARY);
+        .circle_filled(Pos2::new(knob_x, track_rect.center().y), 7.5_f32, TEXT_PRIMARY);
 
     let mut changed = false;
     if resp.clicked() {
@@ -5509,9 +5937,9 @@ fn toggle_switch(ui: &mut Ui, id_salt: &str, val: &mut bool, accent: Color32, to
     changed
 }
 
-fn segmented_3(
+fn segmented_3_icons(
     ui: &mut Ui,
-    labels: [&str; 3],
+    items: [(Option<VectorIcon>, &str); 3],
     selected: usize,
     accent: Color32,
     mut on_pick: impl FnMut(usize),
@@ -5520,40 +5948,62 @@ fn segmented_3(
         .fill(BG_CARD_LOW)
         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
         .inner_margin(Margin::same(3.0))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(99.0))
         .show(ui, |ui| {
             let total_w = ui.available_width().max(150.0);
             let btn_w = ((total_w - 8.0) / 3.0).max(46.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, lbl) in labels.iter().enumerate() {
+                for (i, (ic_opt, lbl)) in items.iter().enumerate() {
                     let act = i == selected;
                     let fill = if act { accent } else { Color32::TRANSPARENT };
-                    let tc = if act {
-                        if accent == ACCENT_AMBER_CONTAINER || accent == ACCENT_AMBER {
-                            Color32::from_rgb(255, 243, 224)
-                        } else {
-                            ON_PRIMARY
-                        }
-                    } else {
-                        TEXT_MUTED
-                    };
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
+                    let tc = if act { ON_PRIMARY } else { TEXT_PRIMARY };
+                    let ic_col = if act { ON_PRIMARY } else { TEXT_MUTED };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 29.0), Sense::click());
                     let bg = if !act && resp.hovered() { BG_CONTROL } else { fill };
-                    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        *lbl,
-                        FontId::proportional(11.5),
+                    ui.painter().rect_filled(rect, Rounding::same(99.0), bg);
+
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap((*lbl).to_string(), FontId::proportional(11.6), tc);
+                    let content_w = if ic_opt.is_some() { 16.0 } else { 0.0 } + galley.size().x;
+                    let mut x = rect.center().x - content_w * 0.5;
+                    if let Some(ic) = ic_opt {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(x + 5.5, rect.center().y),
+                            Vec2::new(11.5, 11.5),
+                        );
+                        draw_vector_icon(ui.painter(), *ic, ir, ic_col);
+                        x += 16.0;
+                    }
+                    ui.painter().galley(
+                        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+                        galley,
                         tc,
                     );
-                    if resp.clicked() {
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         on_pick(i);
                     }
                 }
             });
         });
+}
+
+#[allow(dead_code)]
+fn segmented_3(
+    ui: &mut Ui,
+    labels: [&str; 3],
+    selected: usize,
+    accent: Color32,
+    on_pick: impl FnMut(usize),
+) {
+    segmented_3_icons(
+        ui,
+        [(None, labels[0]), (None, labels[1]), (None, labels[2])],
+        selected,
+        accent,
+        on_pick,
+    );
 }
 
 /// Consistent Studio Slider:
@@ -5875,7 +6325,7 @@ fn build_listen_stage_cards(t: &EngineTelemetry, s: &AppSettings) -> Vec<ListenS
                         role_badge: format!("Mono All{bus_suffix}"),
                         level: sp.level.max(t.ext_left.max(t.ext_right)),
                         split_front_right: false,
-                        accent: STATUS_SUCCESS,
+                        accent: ACCENT_CYAN,
                     });
                 }
                 SpeakerRole::SideLeft if s.enable_rear => {
@@ -6236,11 +6686,7 @@ fn tester_speaker_pad(
             p.rect_filled(bar, Rounding::same(2.0), accent.linear_multiply(0.85));
         }
 
-        let active_fg = if accent == ACCENT_AMBER {
-            Color32::from_rgb(60, 28, 0)
-        } else {
-            ON_PRIMARY
-        };
+        let active_fg = ON_PRIMARY;
         let title_col = if active { active_fg } else { TEXT_PRIMARY };
         let sub_col = if active {
             active_fg
@@ -6321,27 +6767,31 @@ fn paint_idle_listening_wave(ui: &mut Ui, time_s: f32, reduced_motion: bool) {
     Frame::none()
         .fill(BG_WELL)
         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
-        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .rounding(Rounding::same(10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let w = ui.available_width().max(120.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
             let p = ui.painter();
-            let mut pts = Vec::with_capacity(42);
-            let phase = if reduced_motion { 0.0 } else { time_s * 1.8 };
-            for i in 0..=40 {
-                let t = (i as f32) / 40.0;
+            let mut pts = Vec::with_capacity(48);
+            let phase = if reduced_motion { 0.0 } else { time_s * 1.6 };
+            for i in 0..=44 {
+                let t = (i as f32) / 44.0;
                 let x = rect.left() + t * rect.width();
                 let env = (t * std::f32::consts::PI).sin();
-                let y = rect.center().y + (t * 10.0 + phase).sin() * 5.0 * env;
+                let y = rect.center().y + (t * 8.5 + phase).sin() * 6.5 * env;
                 pts.push(Pos2::new(x, y));
             }
             p.add(Shape::line(
-                pts,
-                Stroke::new(1.5_f32, ACCENT_CYAN.linear_multiply(0.45)),
+                pts.clone(),
+                Stroke::new(4.0_f32, ACCENT_CYAN.linear_multiply(0.14)),
             ));
-            ui.add_space(2.0);
+            p.add(Shape::line(
+                pts,
+                Stroke::new(1.6_f32, ACCENT_CYAN.linear_multiply(0.85)),
+            ));
+            ui.add_space(3.0);
             ui.label(
                 RichText::new("Play music or video in any app to see live speaker meters")
                     .size(11.0)
@@ -6365,18 +6815,14 @@ fn onboarding_starter_card(
         .ctx()
         .animate_bool_with_time(Id::new(id_salt), resp.hovered(), 0.14);
 
-    let bg_idle = Color32::from_rgb(24, 29, 38);
-    let bg_hov = Color32::from_rgb(30, 38, 50);
+    let bg_idle = BG_SUBCARD;
+    let bg_hov = BG_CONTROL;
     let fill = Color32::from_rgb(
         (bg_idle.r() as f32 + (bg_hov.r() as f32 - bg_idle.r() as f32) * hov_t) as u8,
         (bg_idle.g() as f32 + (bg_hov.g() as f32 - bg_idle.g() as f32) * hov_t) as u8,
         (bg_idle.b() as f32 + (bg_hov.b() as f32 - bg_idle.b() as f32) * hov_t) as u8,
     );
-    let border = if resp.hovered() {
-        accent
-    } else {
-        Color32::from_rgb(44, 53, 68)
-    };
+    let border = if resp.hovered() { accent } else { BORDER_LINE };
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(11.0), fill);
     p.rect_stroke(rect, Rounding::same(11.0), Stroke::new(1.0_f32, border));
@@ -6693,52 +7139,58 @@ fn connected_speaker_card(
     let border_col = if selected {
         accent
     } else if accent == ACCENT_AMBER {
-        ACCENT_AMBER.linear_multiply(0.85)
+        ACCENT_AMBER.linear_multiply(0.70)
     } else {
         BORDER_LINE
     };
+    let is_headphone = {
+        let lower = full_dev_name.to_ascii_lowercase();
+        lower.contains("headphone")
+            || lower.contains("headset")
+            || lower.contains("earphone")
+            || lower.contains("buds")
+            || lower.contains("x1")
+    };
+    let spk_icon = if is_headphone {
+        VectorIcon::Headphones
+    } else {
+        VectorIcon::Unmute
+    };
+
     let resp = Frame::none()
-        .fill(BG_CARD_LOW)
-        .stroke(Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border_col))
-        .inner_margin(Margin::same(if compact { 7.0 } else { 11.0 }))
-        .rounding(Rounding::same(10.0))
+        .fill(BG_SUBCARD)
+        .stroke(Stroke::new(if selected { 1.4_f32 } else { 1.0_f32 }, border_col))
+        .inner_margin(Margin::same(if compact { 8.0 } else { 12.0 }))
+        .rounding(Rounding::same(12.0))
         .show(ui, |ui| {
-            ui.set_min_height(if compact { 58.0 } else { 98.0 });
+            ui.set_min_height(if compact { 60.0 } else { 102.0 });
             ui.horizontal(|ui| {
-                let dot_col = if muted {
+                let ic_col = if muted {
                     STATUS_RED
                 } else if level > 0.002 {
-                    STATUS_SUCCESS
-                } else {
                     accent
+                } else {
+                    ACCENT_CYAN
                 };
-                let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                let pulse = (level.max(0.0).sqrt() as f32).clamp(0.0, 1.0);
-                if !muted && pulse > 0.04 {
-                    ui.painter().circle_stroke(
-                        dr.center(),
-                        4.0 + pulse * 3.5,
-                        Stroke::new(1.5_f32, accent.linear_multiply(0.5)),
-                    );
-                }
-                ui.painter().circle_filled(dr.center(), 4.0_f32, dot_col);
+                paint_icon(ui, spk_icon, Vec2::new(15.0, 15.0), ic_col);
+                ui.add_space(4.0);
 
                 let title_resp = ui.label(
                     RichText::new(dev_title)
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 dark_tooltip(title_resp, full_dev_name);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let m_col = if *mute_flag { STATUS_RED } else { TEXT_MUTED };
-                    let (mr, mresp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                    let m_col = if *mute_flag { STATUS_RED } else { TEXT_PRIMARY };
+                    let (mr, mresp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
                     ui.painter().rect_filled(
                         mr,
-                        Rounding::same(6.0),
+                        Rounding::same(7.0),
                         if *mute_flag {
-                            Color32::from_rgb(56, 20, 28)
+                            Color32::from_rgb(56, 22, 22)
                         } else if mresp.hovered() {
                             BG_CONTROL
                         } else {
@@ -6748,7 +7200,7 @@ fn connected_speaker_card(
                     draw_vector_icon(
                         ui.painter(),
                         if *mute_flag { VectorIcon::Mute } else { VectorIcon::Unmute },
-                        Rect::from_center_size(mr.center(), Vec2::new(12.0, 12.0)),
+                        Rect::from_center_size(mr.center(), Vec2::new(13.0, 13.0)),
                         m_col,
                     );
                     if mresp.clicked() {
@@ -6762,18 +7214,18 @@ fn connected_speaker_card(
                 });
             });
 
-            // Subtle role badge pill + truncated hardware path
+            // Warm subtle role badge pill
             ui.horizontal(|ui| {
                 Frame::none()
-                    .fill(BG_CONTROL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                    .inner_margin(Margin::symmetric(6.0, 1.5))
-                    .rounding(Rounding::same(4.0))
+                    .fill(Color32::from_rgb(44, 36, 28))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(66, 54, 42)))
+                    .inner_margin(Margin::symmetric(8.0, 2.0))
+                    .rounding(Rounding::same(99.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(role_badge).size(10.0).color(accent));
+                        ui.label(RichText::new(role_badge).size(10.0).color(ACCENT_CYAN));
                     });
             });
-            ui.add_space(if compact { 4.0 } else { 8.0 });
+            ui.add_space(if compact { 5.0 } else { 9.0 });
 
             let mut g_f = *gain_db as f32;
             let (c, s) = studio_slider(
@@ -6806,60 +7258,65 @@ fn connected_speaker_card(
 
 fn paint_pan_and_spectrum_strip(ui: &mut Ui, t: &EngineTelemetry, lap_muted: bool) {
     let w = ui.available_width().max(260.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
     let p = ui.painter_at(rect);
 
-    p.rect_filled(rect, Rounding::same(8.0), BG_WELL);
-    p.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER_LINE));
+    p.rect_filled(rect, Rounding::same(10.0), BG_WELL);
+    p.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, BORDER_LINE));
 
-    // Left->Center->Right Pan Line
+    // Left -> Center -> Right Pan Balance Line
     let left_x = rect.left() + 44.0;
     let right_x = rect.right() - 44.0;
-    let cy = rect.top() + 11.0;
+    let cy = rect.top() + 13.0;
     p.line_segment(
         [Pos2::new(left_x, cy), Pos2::new(right_x, cy)],
-        Stroke::new(2.0_f32, BORDER_LINE),
+        Stroke::new(2.0_f32, Color32::from_rgb(56, 48, 41)),
     );
     p.text(
         Pos2::new(left_x - 16.0, cy),
         Align2::CENTER_CENTER,
         "L",
-        FontId::proportional(10.0),
+        FontId::proportional(10.2),
         TEXT_MUTED,
     );
     p.text(
         Pos2::new(right_x + 16.0, cy),
         Align2::CENTER_CENTER,
         "R",
-        FontId::proportional(10.0),
+        FontId::proportional(10.2),
         TEXT_MUTED,
     );
 
     let pan_u = ((t.pan_position.clamp(-1.0, 1.0) + 1.0) * 0.5) as f32;
     let pan_x = egui::lerp(left_x..=right_x, pan_u);
-    let pan_col = if t.pan_position.abs() < 0.28 {
-        ACCENT_AMBER
-    } else {
-        ACCENT_CYAN
-    };
-    p.circle_filled(Pos2::new(pan_x, cy), 5.0_f32, pan_col);
+    p.circle_filled(Pos2::new(pan_x, cy), 8.0_f32, ACCENT_CYAN.linear_multiply(0.22));
+    p.circle_filled(Pos2::new(pan_x, cy), 5.2_f32, ACCENT_CYAN);
 
-    // 16-band Center Spectrum Bars along bottom half
-    let bar_w = ((rect.width() - 40.0) / 16.0 - 4.0).clamp(4.0, 20.0);
+    // Sleek segmented horizontal pill LED equalizer bar underneath
+    let seg_count = 20usize;
     let gap = 4.0_f32;
-    let start_x = rect.center().x - (16.0 * (bar_w + gap) - gap) * 0.5;
-    let base_y = rect.bottom() - 5.0;
-    for i in 0..16 {
-        let mag = if lap_muted {
-            0.0
+    let total_bar_w = (rect.width() * 0.44).clamp(160.0, 320.0);
+    let seg_w = ((total_bar_w - ((seg_count - 1) as f32) * gap) / (seg_count as f32)).max(6.0);
+    let start_x = rect.center().x - total_bar_w * 0.5;
+    let seg_y = rect.bottom() - 8.5;
+    let any_live = t.signal_detected && !lap_muted;
+    for i in 0..seg_count {
+        let bin = (i * 16) / seg_count;
+        let mag = if !any_live {
+            if i < 12 { 0.35 } else { 0.12 }
         } else {
-            t.center_spectrum.get(i).copied().unwrap_or(0.0) as f32
+            t.center_spectrum.get(bin).copied().unwrap_or(0.0) as f32
         };
-        let bh = (2.0 + mag * 13.0).clamp(2.0, 13.0);
-        let x = start_x + (i as f32) * (bar_w + gap);
-        let r = Rect::from_min_max(Pos2::new(x, base_y - bh), Pos2::new(x + bar_w, base_y));
-        let col = if (4..=11).contains(&i) { ACCENT_AMBER } else { ACCENT_CYAN };
-        p.rect_filled(r, Rounding::same(1.5), col.linear_multiply(0.85));
+        let col = if any_live && mag > 0.14 {
+            ACCENT_AMBER
+        } else if mag > 0.25 {
+            ACCENT_CYAN.linear_multiply(0.85)
+        } else {
+            Color32::from_rgb(78, 67, 56)
+        };
+        let x = start_x + (i as f32) * (seg_w + gap);
+        let r = Rect::from_min_size(Pos2::new(x, seg_y), Vec2::new(seg_w, 3.0));
+        p.rect_filled(r, Rounding::same(1.5), col);
     }
 }
 
@@ -6996,7 +7453,7 @@ fn routing_preset_card(
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 74.0), Sense::click());
     let fill = if active {
-        Color32::from_rgb(20, 38, 46)
+        Color32::from_rgb(44, 34, 24)
     } else if resp.hovered() {
         BG_CONTROL
     } else {
@@ -7040,7 +7497,7 @@ fn routing_preset_card(
         Pos2::new(rect.right() - diagram_w - 8.0, rect.top() + 14.0),
         Pos2::new(rect.right() - 8.0, rect.bottom() - 14.0),
     );
-    p.rect_filled(diag, Rounding::same(6.0), Color32::from_rgb(14, 17, 23));
+    p.rect_filled(diag, Rounding::same(6.0), BG_APP);
     p.rect_stroke(diag, Rounding::same(6.0), Stroke::new(1.0_f32, BORDER_LINE));
 
     let (fl_c, fc_c, fr_c, sl_c, sr_c) = match choice {
@@ -7117,9 +7574,9 @@ fn interactive_eq_graph(ui: &mut Ui, eq: &mut EqSettings) -> (bool, bool) {
     ] {
         let y = db_to_y(db);
         let col = if db == 0.0 {
-            Color32::from_rgb(56, 68, 86)
+            Color32::from_rgb(76, 65, 54)
         } else {
-            Color32::from_rgb(28, 34, 44)
+            Color32::from_rgb(38, 32, 27)
         };
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0_f32, col));
         p.text(
@@ -7146,7 +7603,7 @@ fn interactive_eq_graph(ui: &mut Ui, eq: &mut EqSettings) -> (bool, bool) {
         let x = freq_to_x(f);
         p.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
-            Stroke::new(1.0_f32, Color32::from_rgb(28, 34, 44)),
+            Stroke::new(1.0_f32, Color32::from_rgb(38, 32, 27)),
         );
         p.text(
             Pos2::new(x, plot.bottom() + 10.0),
@@ -7268,6 +7725,133 @@ fn draw_vector_icon(p: &egui::Painter, icon: VectorIcon, r: Rect, col: Color32) 
         VectorIcon::Listen => {
             p.circle_stroke(c, rad * 0.72, stroke);
             p.circle_filled(c, rad * 0.28, col);
+        }
+        VectorIcon::Waveform => {
+            let xs = [-rad * 0.62, -rad * 0.22, rad * 0.18, rad * 0.58];
+            let hs = [rad * 0.35, rad * 0.85, rad * 0.55, rad * 0.42];
+            for i in 0..4 {
+                p.line_segment(
+                    [Pos2::new(c.x + xs[i], c.y - hs[i]), Pos2::new(c.x + xs[i], c.y + hs[i])],
+                    Stroke::new(1.8_f32, col),
+                );
+            }
+        }
+        VectorIcon::Headphones => {
+            let pts: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                    Pos2::new(c.x + a.cos() * rad * 0.72, c.y + 1.0 + a.sin() * rad * 0.78)
+                })
+                .collect();
+            p.add(Shape::line(pts, stroke));
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - rad * 0.70, c.y + rad * 0.32), Vec2::new(rad * 0.36, rad * 0.68)),
+                Rounding::same(1.5),
+                col,
+            );
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x + rad * 0.70, c.y + rad * 0.32), Vec2::new(rad * 0.36, rad * 0.68)),
+                Rounding::same(1.5),
+                col,
+            );
+        }
+        VectorIcon::Crown => {
+            let pts = vec![
+                Pos2::new(c.x - rad * 0.82, c.y + rad * 0.48),
+                Pos2::new(c.x - rad * 0.82, c.y - rad * 0.35),
+                Pos2::new(c.x - rad * 0.35, c.y + rad * 0.05),
+                Pos2::new(c.x, c.y - rad * 0.60),
+                Pos2::new(c.x + rad * 0.35, c.y + rad * 0.05),
+                Pos2::new(c.x + rad * 0.82, c.y - rad * 0.35),
+                Pos2::new(c.x + rad * 0.82, c.y + rad * 0.48),
+            ];
+            p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+        VectorIcon::Gear => {
+            p.circle_stroke(c, rad * 0.46, stroke);
+            for i in 0..6 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_3;
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + a.cos() * rad * 0.58, c.y + a.sin() * rad * 0.58),
+                        Pos2::new(c.x + a.cos() * rad * 0.86, c.y + a.sin() * rad * 0.86),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        VectorIcon::User => {
+            p.circle_stroke(c, rad * 0.85, stroke);
+            p.circle_filled(Pos2::new(c.x, c.y - rad * 0.18), rad * 0.28, col);
+            let arc: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                    Pos2::new(c.x + a.cos() * rad * 0.46, c.y + rad * 0.55 + a.sin() * rad * 0.28)
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+        }
+        VectorIcon::Leaf => {
+            let outline = vec![
+                Pos2::new(c.x - rad * 0.65, c.y + rad * 0.55),
+                Pos2::new(c.x - rad * 0.45, c.y - rad * 0.35),
+                Pos2::new(c.x + rad * 0.58, c.y - rad * 0.68),
+                Pos2::new(c.x + rad * 0.52, c.y + rad * 0.25),
+            ];
+            p.add(Shape::closed_line(outline, stroke));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - rad * 0.68, c.y + rad * 0.62),
+                    Pos2::new(c.x + rad * 0.35, c.y - rad * 0.38),
+                ],
+                stroke,
+            );
+        }
+        VectorIcon::Bolt => {
+            let pts = vec![
+                Pos2::new(c.x + rad * 0.15, c.y - rad * 0.88),
+                Pos2::new(c.x - rad * 0.55, c.y + rad * 0.06),
+                Pos2::new(c.x - rad * 0.02, c.y + rad * 0.06),
+                Pos2::new(c.x - rad * 0.18, c.y + rad * 0.88),
+                Pos2::new(c.x + rad * 0.55, c.y - rad * 0.06),
+                Pos2::new(c.x + rad * 0.02, c.y - rad * 0.06),
+            ];
+            p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+        VectorIcon::Music => {
+            p.circle_filled(Pos2::new(c.x - rad * 0.38, c.y + rad * 0.42), rad * 0.26, col);
+            p.circle_filled(Pos2::new(c.x + rad * 0.38, c.y + rad * 0.28), rad * 0.26, col);
+            p.line_segment([Pos2::new(c.x - rad * 0.16, c.y + rad * 0.40), Pos2::new(c.x - rad * 0.16, c.y - rad * 0.56)], stroke);
+            p.line_segment([Pos2::new(c.x + rad * 0.60, c.y + rad * 0.26), Pos2::new(c.x + rad * 0.60, c.y - rad * 0.72)], stroke);
+            p.line_segment([Pos2::new(c.x - rad * 0.16, c.y - rad * 0.56), Pos2::new(c.x + rad * 0.60, c.y - rad * 0.72)], Stroke::new(2.0_f32, col));
+        }
+        VectorIcon::Moon => {
+            p.circle_filled(c, rad * 0.66, col);
+            p.circle_filled(Pos2::new(c.x + rad * 0.32, c.y - rad * 0.22), rad * 0.52, BG_CARD_LOW);
+        }
+        VectorIcon::Check => {
+            p.circle_filled(c, rad * 0.88, col);
+            let chk = vec![
+                Pos2::new(c.x - rad * 0.42, c.y + rad * 0.02),
+                Pos2::new(c.x - rad * 0.10, c.y + rad * 0.36),
+                Pos2::new(c.x + rad * 0.44, c.y - rad * 0.32),
+            ];
+            p.add(Shape::line(chk, Stroke::new(1.8_f32, ON_PRIMARY)));
+        }
+        VectorIcon::Bars => {
+            let xs = [-rad * 0.50, 0.0, rad * 0.50];
+            let hs = [rad * 0.90, rad * 1.45, rad * 0.65];
+            let bottom = c.y + rad * 0.72;
+            for i in 0..3 {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(c.x + xs[i] - 1.5, bottom - hs[i]),
+                        Pos2::new(c.x + xs[i] + 1.5, bottom),
+                    ),
+                    Rounding::same(1.5),
+                    col,
+                );
+            }
         }
         VectorIcon::Sliders => {
             for dy in [-rad * 0.55, 0.0, rad * 0.55] {

@@ -17,21 +17,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
 };
 
-// Canonical CenterStage Audio Logo Palette & Proportions
-pub const TILE_OBSIDIAN: Color32 = Color32::from_rgb(11, 16, 22); // #0B1016
-pub const BAR_CYAN: Color32 = Color32::from_rgb(34, 211, 238);     // #22D3EE
-pub const BAR_AMBER: Color32 = Color32::from_rgb(245, 158, 11);    // #F59E0B
+// Canonical CenterStage Audio Logo Palette & Proportions (Warm Obsidian & Champagne Gold)
+pub const TILE_OBSIDIAN: Color32 = Color32::from_rgb(20, 17, 15);    // #14110F
+pub const BAR_CHAMPAGNE: Color32 = Color32::from_rgb(242, 210, 169); // #F2D2A9
+pub const BAR_GOLD: Color32 = Color32::from_rgb(238, 159, 66);       // #EE9F42
+pub const BAR_BRONZE: Color32 = Color32::from_rgb(201, 146, 84);     // #C99254
 pub const ICO_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
 const TILE_MARGIN_NORM: f32 = 0.025;
 const TILE_RADIUS_NORM: f32 = 0.235;
-const BAR_WIDTH_NORM: f32 = 0.132;
-const SIDE_OFFSET_NORM: f32 = 0.220;
-const SIDE_HEIGHT_NORM: f32 = 0.360;
-const CENTER_HEIGHT_NORM: f32 = 0.580;
+const BAR_WIDTH_NORM: f32 = 0.108;
+const OUTER_OFFSET_NORM: f32 = 0.275;
+const INNER_OFFSET_NORM: f32 = 0.145;
+const OUTER_HEIGHT_NORM: f32 = 0.195;
+const INNER_HEIGHT_NORM: f32 = 0.425;
+const CENTER_HEIGHT_NORM: f32 = 0.650;
 
-/// Paints the unified CenterStage Audio logo mark (obsidian rounded tile + glass rim
-/// + symmetric cyan / amber / cyan rounded pill bars) with subtle soft hover/active glow.
+/// Paints the unified CenterStage Audio logo mark (warm obsidian rounded tile + brushed gold rim
+/// + symmetrical 5-bar champagne/gold equalizer waveform) with subtle soft hover/active glow.
 pub fn paint_brand_logo(
     ui: &mut Ui,
     id_salt: &str,
@@ -64,56 +67,42 @@ pub fn paint_brand_logo(
         p.rect_stroke(
             tile_rect.expand(1.5),
             Rounding::same(tile_r + 1.5),
-            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(34, 211, 238, outer_a)),
+            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(242, 210, 169, outer_a)),
         );
     }
 
-    // Matte deep obsidian-navy rounded-square tile (#0B1016)
+    // Matte warm obsidian rounded-square tile (#14110F)
     p.rect_filled(tile_rect, Rounding::same(tile_r), TILE_OBSIDIAN);
 
-    // Warm soft radial/pill glow behind center amber bar inside the tile
+    // Soft warm honey-gold radial aura behind center bar inside the tile
     let c = tile_rect.center();
     let glow_boost = 1.0 + 0.25 * glow_mix;
     p.circle_filled(
         c,
         tile_rect.width() * 0.28,
-        Color32::from_rgba_unmultiplied(245, 158, 11, (22.0 * glow_boost).min(60.0) as u8),
+        Color32::from_rgba_unmultiplied(238, 159, 66, (22.0 * glow_boost).min(56.0) as u8),
     );
     p.circle_filled(
         c,
         tile_rect.width() * 0.17,
-        Color32::from_rgba_unmultiplied(245, 158, 11, (36.0 * glow_boost).min(80.0) as u8),
+        Color32::from_rgba_unmultiplied(238, 159, 66, (34.0 * glow_boost).min(78.0) as u8),
     );
 
-    // Thin subtle glass border highlight
-    let border_alpha = (38.0 + 36.0 * glow_mix).round() as u8;
+    // Thin subtle brushed-champagne border highlight
+    let border_alpha = (44.0 + 36.0 * glow_mix).round() as u8;
     p.rect_stroke(
         tile_rect,
         Rounding::same(tile_r),
         Stroke::new(
             (side * 0.042).max(1.0),
-            Color32::from_rgba_unmultiplied(212, 228, 248, border_alpha),
+            Color32::from_rgba_unmultiplied(234, 200, 158, border_alpha),
         ),
     );
-    if side >= 20.0 {
-        let inset = tile_rect.shrink(1.0);
-        let rim_x0 = inset.left() + tile_r * 0.72;
-        let rim_x1 = inset.right() - tile_r * 0.72;
-        if rim_x1 > rim_x0 {
-            p.line_segment(
-                [Pos2::new(rim_x0, inset.top()), Pos2::new(rim_x1, inset.top())],
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 + 18.0 * glow_mix) as u8),
-                ),
-            );
-        }
-    }
 
-    // Three centered symmetrical rounded pill-shaped soundwave bars
     let bar_w = tile_rect.width() * BAR_WIDTH_NORM;
     let bar_r = bar_w * 0.5;
-    let dx = tile_rect.width() * SIDE_OFFSET_NORM;
+    let dx_out = tile_rect.width() * OUTER_OFFSET_NORM;
+    let dx_in = tile_rect.width() * INNER_OFFSET_NORM;
     let pulse_h = if active && !reduced_motion {
         1.0 + 0.06 * (time_s * 3.0).sin()
     } else {
@@ -121,9 +110,68 @@ pub fn paint_brand_logo(
     };
 
     let bars = [
-        (-dx, tile_rect.height() * SIDE_HEIGHT_NORM, BAR_CYAN),
-        (0.0, tile_rect.height() * CENTER_HEIGHT_NORM * pulse_h, BAR_AMBER),
-        (dx, tile_rect.height() * SIDE_HEIGHT_NORM, BAR_CYAN),
+        (-dx_out, tile_rect.height() * OUTER_HEIGHT_NORM, BAR_BRONZE),
+        (-dx_in, tile_rect.height() * INNER_HEIGHT_NORM, BAR_CHAMPAGNE),
+        (0.0, tile_rect.height() * CENTER_HEIGHT_NORM * pulse_h, BAR_GOLD),
+        (dx_in, tile_rect.height() * INNER_HEIGHT_NORM, BAR_CHAMPAGNE),
+        (dx_out, tile_rect.height() * OUTER_HEIGHT_NORM, BAR_BRONZE),
+    ];
+    for (ox, bh, col) in bars {
+        let r = Rect::from_center_size(Pos2::new(c.x + ox, c.y), Vec2::new(bar_w, bh));
+        p.rect_filled(r, Rounding::same(bar_r), col);
+    }
+}
+
+/// Paints the floating warm brushed-champagne & honey-gold 5-bar equalizer emblem
+/// directly on the CenterStage Studio sidebar & headers (no heavy circular border box).
+pub fn paint_studio_brand_mark(
+    ui: &mut Ui,
+    id_salt: &str,
+    size: Vec2,
+    active: bool,
+    time_s: f32,
+    reduced_motion: bool,
+) {
+    let side = size.x.min(size.y).max(16.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let hovered = resp.hovered();
+    let glow_mix = ui.ctx().animate_bool_with_time(
+        Id::new((id_salt, "studio_brand_glow")),
+        hovered || active,
+        0.18,
+    );
+    let p = ui.painter();
+    let c = rect.center();
+
+    // Very subtle soft ambient light behind floating bars (zero sharp ring edge)
+    let boost = 1.0 + 0.35 * glow_mix;
+    p.circle_filled(
+        c,
+        side * 0.42,
+        Color32::from_rgba_unmultiplied(238, 159, 66, (10.0 * boost).min(28.0) as u8),
+    );
+
+    let bar_w = (side * 0.132).max(2.4);
+    let bar_r = bar_w * 0.5;
+    let dx1 = side * 0.20;
+    let dx2 = side * 0.38;
+    let pulse_c = if active && !reduced_motion {
+        1.0 + 0.08 * (time_s * 3.0).sin()
+    } else {
+        1.0
+    };
+    let pulse_s = if active && !reduced_motion {
+        1.0 + 0.05 * (time_s * 2.4 + 1.1).sin()
+    } else {
+        1.0
+    };
+
+    let bars = [
+        (-dx2, side * 0.16, BAR_BRONZE),
+        (-dx1, side * 0.44 * pulse_s, BAR_CHAMPAGNE),
+        (0.0, side * 0.72 * pulse_c, BAR_GOLD),
+        (dx1, side * 0.44 * pulse_s, BAR_CHAMPAGNE),
+        (dx2, side * 0.16, BAR_BRONZE),
     ];
     for (ox, bh, col) in bars {
         let r = Rect::from_center_size(Pos2::new(c.x + ox, c.y), Vec2::new(bar_w, bh));
@@ -230,8 +278,10 @@ pub fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
     let border_w = (0.042 * tile_s).max(1.0 / (s as f32));
 
     let bar_half_w = (tile_s * BAR_WIDTH_NORM) * 0.5;
-    let dx = tile_s * SIDE_OFFSET_NORM;
-    let side_half_h = (tile_s * SIDE_HEIGHT_NORM) * 0.5;
+    let dx_out = tile_s * OUTER_OFFSET_NORM;
+    let dx_in = tile_s * INNER_OFFSET_NORM;
+    let outer_half_h = (tile_s * OUTER_HEIGHT_NORM) * 0.5;
+    let inner_half_h = (tile_s * INNER_HEIGHT_NORM) * 0.5;
     let center_half_h = (tile_s * CENTER_HEIGHT_NORM) * 0.5;
 
     let aa = 0.52 / (s as f32);
@@ -256,67 +306,58 @@ pub fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
                         continue;
                     }
 
-                    // 1. Matte deep obsidian-navy fill (#0B1016)
-                    let mut r = 11.0_f32 / 255.0;
-                    let mut g = 16.0_f32 / 255.0;
-                    let mut b = 22.0_f32 / 255.0;
+                    // 1. Matte deep obsidian-espresso fill (#14110F)
+                    let mut r = 20.0_f32 / 255.0;
+                    let mut g = 17.0_f32 / 255.0;
+                    let mut b = 15.0_f32 / 255.0;
 
-                    // 2. Thin subtle glass border highlight inside tile rim
+                    // 2. Thin subtle champagne-gold glass border highlight inside tile rim
                     if d_tile > -border_w {
                         let rim_edge = 1.0 - ((-d_tile) / border_w).clamp(0.0, 1.0);
-                        let top_boost = if y < -tile_half * 0.55 { 0.22 } else { 0.14 };
+                        let top_boost = if y < -tile_half * 0.55 { 0.24 } else { 0.14 };
                         let ba = top_boost * (0.45 + 0.55 * rim_edge);
-                        r = r * (1.0 - ba) + 0.85 * ba;
-                        g = g * (1.0 - ba) + 0.91 * ba;
-                        b = b * (1.0 - ba) + 0.98 * ba;
+                        r = r * (1.0 - ba) + (234.0 / 255.0) * ba;
+                        g = g * (1.0 - ba) + (200.0 / 255.0) * ba;
+                        b = b * (1.0 - ba) + (158.0 / 255.0) * ba;
                     }
 
-                    // 3. Soft warm amber-gold center glow strictly inside tile
+                    // 3. Soft warm honey-gold center aura strictly inside tile
                     let dist_c = (x * x + y * y).sqrt();
-                    let glow_r = tile_s * 0.30;
+                    let glow_r = tile_s * 0.34;
                     if dist_c < glow_r {
                         let t = 1.0 - (dist_c / glow_r);
                         let ga = 0.24 * t * t;
-                        r = r * (1.0 - ga) + (245.0 / 255.0) * ga;
-                        g = g * (1.0 - ga) + (158.0 / 255.0) * ga;
-                        b = b * (1.0 - ga) + (11.0 / 255.0) * ga;
+                        r = r * (1.0 - ga) + (238.0 / 255.0) * ga;
+                        g = g * (1.0 - ga) + (159.0 / 255.0) * ga;
+                        b = b * (1.0 - ga) + (66.0 / 255.0) * ga;
                     }
 
-                    // 4. Three centered symmetrical pill-shaped soundwave bars
-                    let d_left = sd_rounded_box(
-                        x + dx,
-                        y,
-                        bar_half_w,
-                        side_half_h,
-                        bar_half_w,
-                    );
-                    let d_right = sd_rounded_box(
-                        x - dx,
-                        y,
-                        bar_half_w,
-                        side_half_h,
-                        bar_half_w,
-                    );
-                    let d_center = sd_rounded_box(
-                        x,
-                        y,
-                        bar_half_w,
-                        center_half_h,
-                        bar_half_w,
-                    );
+                    // 4. Five centered symmetrical pill-shaped soundwave bars
+                    let d_outer = sd_rounded_box(x + dx_out, y, bar_half_w, outer_half_h, bar_half_w)
+                        .min(sd_rounded_box(x - dx_out, y, bar_half_w, outer_half_h, bar_half_w));
+                    let d_inner = sd_rounded_box(x + dx_in, y, bar_half_w, inner_half_h, bar_half_w)
+                        .min(sd_rounded_box(x - dx_in, y, bar_half_w, inner_half_h, bar_half_w));
+                    let d_center = sd_rounded_box(x, y, bar_half_w, center_half_h, bar_half_w);
 
-                    let cyan_cov = smooth_cov(d_left, aa).max(smooth_cov(d_right, aa));
-                    if cyan_cov > 0.0001 {
-                        r = r * (1.0 - cyan_cov) + (34.0 / 255.0) * cyan_cov;
-                        g = g * (1.0 - cyan_cov) + (211.0 / 255.0) * cyan_cov;
-                        b = b * (1.0 - cyan_cov) + (238.0 / 255.0) * cyan_cov;
+                    let bronze_cov = smooth_cov(d_outer, aa);
+                    if bronze_cov > 0.0001 {
+                        r = r * (1.0 - bronze_cov) + (201.0 / 255.0) * bronze_cov;
+                        g = g * (1.0 - bronze_cov) + (146.0 / 255.0) * bronze_cov;
+                        b = b * (1.0 - bronze_cov) + (84.0 / 255.0) * bronze_cov;
                     }
 
-                    let amber_cov = smooth_cov(d_center, aa);
-                    if amber_cov > 0.0001 {
-                        r = r * (1.0 - amber_cov) + (245.0 / 255.0) * amber_cov;
-                        g = g * (1.0 - amber_cov) + (158.0 / 255.0) * amber_cov;
-                        b = b * (1.0 - amber_cov) + (11.0 / 255.0) * amber_cov;
+                    let champ_cov = smooth_cov(d_inner, aa);
+                    if champ_cov > 0.0001 {
+                        r = r * (1.0 - champ_cov) + (242.0 / 255.0) * champ_cov;
+                        g = g * (1.0 - champ_cov) + (210.0 / 255.0) * champ_cov;
+                        b = b * (1.0 - champ_cov) + (169.0 / 255.0) * champ_cov;
+                    }
+
+                    let gold_cov = smooth_cov(d_center, aa);
+                    if gold_cov > 0.0001 {
+                        r = r * (1.0 - gold_cov) + (238.0 / 255.0) * gold_cov;
+                        g = g * (1.0 - gold_cov) + (159.0 / 255.0) * gold_cov;
+                        b = b * (1.0 - gold_cov) + (66.0 / 255.0) * gold_cov;
                     }
 
                     // Premultiplied accumulation
@@ -519,20 +560,22 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Canonical SVG matching the exact normalized coordinates and hex colors for WebView/browser favicon use.
+/// Canonical SVG matching the exact normalized coordinates and warm obsidian/champagne-gold colors.
 pub fn build_brand_svg() -> &'static str {
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
   <defs>
-    <radialGradient id="amberGlow" cx="50%" cy="50%" r="34%">
-      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    <radialGradient id="goldGlow" cx="50%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#EE9F42" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#EE9F42" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect x="6.4" y="6.4" width="243.2" height="243.2" rx="57.15" fill="#0B1016" stroke="#D4E4F8" stroke-opacity="0.16" stroke-width="10"/>
-  <circle cx="128" cy="128" r="76" fill="url(#amberGlow)"/>
-  <rect x="58.4" y="84.2" width="32.1" height="87.6" rx="16.05" fill="#22D3EE"/>
-  <rect x="111.95" y="57.5" width="32.1" height="141.0" rx="16.05" fill="#F59E0B"/>
-  <rect x="165.5" y="84.2" width="32.1" height="87.6" rx="16.05" fill="#22D3EE"/>
+  <rect x="6.4" y="6.4" width="243.2" height="243.2" rx="57.15" fill="#14110F" stroke="#EAC89E" stroke-opacity="0.22" stroke-width="10"/>
+  <circle cx="128" cy="128" r="82" fill="url(#goldGlow)"/>
+  <rect x="48.0" y="104.3" width="26.2" height="47.4" rx="13.1" fill="#C99254"/>
+  <rect x="79.6" y="76.3" width="26.2" height="103.4" rx="13.1" fill="#F2D2A9"/>
+  <rect x="114.9" y="48.9" width="26.2" height="158.2" rx="13.1" fill="#EE9F42"/>
+  <rect x="150.2" y="76.3" width="26.2" height="103.4" rx="13.1" fill="#F2D2A9"/>
+  <rect x="181.8" y="104.3" width="26.2" height="47.4" rx="13.1" fill="#C99254"/>
 </svg>
 "##
 }
@@ -593,8 +636,8 @@ mod tests {
     #[test]
     fn test_brand_svg_uses_exact_theme_colors() {
         let svg = build_brand_svg();
-        assert!(svg.contains("#0B1016"));
-        assert!(svg.contains("#22D3EE"));
-        assert!(svg.contains("#F59E0B"));
+        assert!(svg.contains("#14110F"));
+        assert!(svg.contains("#F2D2A9"));
+        assert!(svg.contains("#EE9F42"));
     }
 }

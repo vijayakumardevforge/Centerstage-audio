@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app_ui::{
-    dark_tooltip, ACCENT_AMBER, ACCENT_CYAN, BG_APP, BG_CARD,
-    BG_CARD_LOW, BG_CONTROL, BG_HOVER, BG_WELL, BORDER_LINE, ON_PRIMARY, STATUS_RED,
+    dark_tooltip, paint_ambient_silk_waves, ACCENT_AMBER, ACCENT_CYAN, BG_APP, BG_CARD,
+    BG_CARD_LOW, BG_CONTROL, BG_HOVER, BG_SUBCARD, BG_WELL, BORDER_LINE, ON_PRIMARY, STATUS_RED,
     STATUS_SUCCESS, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::audio_router::estimate_picks_alignment;
@@ -41,7 +41,7 @@ const CARD_BG_LAYERED: Color32 = BG_CARD;
 const CARD_BORDER_CRISP: Color32 = BORDER_LINE;
 const ROW_BG_IDLE: Color32 = BG_CARD_LOW;
 const ROW_BG_HOVER: Color32 = BG_HOVER;
-const ROW_BG_SELECTED: Color32 = Color32::from_rgb(28, 42, 56);
+const ROW_BG_SELECTED: Color32 = Color32::from_rgb(44, 34, 24);
 const TEAL_SUBTLE: Color32 = STATUS_SUCCESS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1524,11 +1524,13 @@ impl DeviceSetupState {
         let ready_spks_cnt = self.ready_speaker_count(blocked_bt_ids);
 
         studio_elevated_frame(false, false, 0.0).show(ui, |ui| {
+            let hdr_r = ui.max_rect();
+            paint_ambient_silk_waves(ui.painter_at(hdr_r), hdr_r, false);
             ui.horizontal(|ui| {
-                crate::brand_icon::paint_brand_logo(
+                crate::brand_icon::paint_studio_brand_mark(
                     ui,
                     "setup_hdr_logo",
-                    Vec2::new(28.0, 28.0),
+                    Vec2::new(30.0, 30.0),
                     any_scanning || !self.testing_device_id.is_empty(),
                     time_s,
                     self.reduced_motion,
@@ -1798,30 +1800,30 @@ impl DeviceSetupState {
                             let (badge_lbl, badge_bg, badge_bd, badge_fg) = if lap_snap.is_none() {
                                 (
                                     "Unavailable",
-                                    Color32::from_rgb(38, 46, 61),
-                                    Color32::from_rgb(100, 116, 139),
-                                    Color32::from_rgb(203, 213, 225),
+                                    BG_CONTROL,
+                                    TEXT_DIM,
+                                    TEXT_MUTED,
                                 )
                             } else if !self.laptop_speaker_enabled {
                                 (
                                     "Disabled",
-                                    Color32::from_rgb(38, 46, 61),
-                                    Color32::from_rgb(100, 116, 139),
-                                    Color32::from_rgb(203, 213, 225),
+                                    BG_CONTROL,
+                                    TEXT_DIM,
+                                    TEXT_MUTED,
                                 )
                             } else if self.laptop_speaker_muted {
                                 (
                                     "Muted",
-                                    Color32::from_rgb(56, 37, 16),
+                                    Color32::from_rgb(48, 32, 16),
                                     ACCENT_AMBER,
-                                    Color32::from_rgb(252, 211, 77),
+                                    Color32::from_rgb(245, 224, 184),
                                 )
                             } else {
                                 (
                                     "Active",
-                                    Color32::from_rgb(16, 43, 53),
+                                    Color32::from_rgb(44, 34, 24),
                                     ACCENT_CYAN,
-                                    Color32::from_rgb(125, 243, 252),
+                                    ACCENT_CYAN,
                                 )
                             };
                             Frame::none()
@@ -2434,7 +2436,7 @@ impl DeviceSetupState {
             .collect();
 
         Frame::none()
-            .fill(Color32::from_rgb(20, 32, 42))
+            .fill(BG_SUBCARD)
             .stroke(Stroke::new(1.0_f32, ACCENT_CYAN.linear_multiply(0.75)))
             .inner_margin(Margin::symmetric(16.0, 12.0))
             .rounding(Rounding::same(12.0))
@@ -2713,7 +2715,7 @@ fn paint_card_shimmer(p: &egui::Painter, rect: Rect, time_s: f32) {
         clipped.rect_filled(
             strip,
             Rounding::ZERO,
-            Color32::from_rgba_unmultiplied(147, 204, 255, alpha),
+            Color32::from_rgba_unmultiplied(234, 200, 158, alpha),
         );
     }
 }
@@ -2779,7 +2781,7 @@ fn card_header_animated(
             if let Some(cnt) = selected_count {
                 let sel_col = if cnt > 0 { ACCENT_CYAN } else { TEXT_MUTED };
                 let sel_bg = if cnt > 0 {
-                    Color32::from_rgba_unmultiplied(34, 211, 238, 22)
+                    Color32::from_rgba_unmultiplied(234, 200, 158, 26)
                 } else {
                     BG_WELL
                 };
@@ -2812,7 +2814,7 @@ fn setup_toggle_switch(
     let t = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_salt), on, 0.14);
-    let track_col = lerp_color(Color32::from_rgb(45, 54, 68), accent, t);
+    let track_col = lerp_color(BG_CONTROL, accent, t);
     ui.painter()
         .rect_filled(rect, Rounding::same(10.0), track_col);
     ui.painter().rect_stroke(
@@ -2854,7 +2856,7 @@ fn refresh_action_button(
     let draw_rect = rect.translate(Vec2::new(0.0, press_offset));
 
     let fill = if spinning {
-        Color32::from_rgb(20, 40, 48)
+        Color32::from_rgb(42, 34, 25)
     } else {
         lerp_color(BG_CONTROL, ROW_BG_HOVER, hover_t)
     };
@@ -3068,28 +3070,29 @@ fn micro_button(
 }
 
 fn primary_save_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    let fg = ON_PRIMARY;
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), BG_APP);
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
     let w = galley.size().x + 28.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
     let hover_t = ui
         .ctx()
         .animate_bool_with_time(Id::new("setup_save_btn"), enabled && resp.hovered(), 0.14);
     let base = if enabled { ACCENT_CYAN } else { TEXT_DIM };
-    let fill = lerp_color(base, Color32::from_rgb(80, 228, 248), hover_t * 0.55);
+    let fill = lerp_color(base, Color32::from_rgb(248, 218, 178), hover_t * 0.65);
     if enabled && hover_t > 0.01 {
         ui.painter().rect_stroke(
             rect.expand(1.5),
-            Rounding::same(9.0),
+            Rounding::same(99.0),
             Stroke::new(1.5_f32, ACCENT_CYAN.linear_multiply(hover_t * 0.45)),
         );
     }
-    ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
+    ui.painter().rect_filled(rect, Rounding::same(99.0), fill);
     ui.painter().galley(
         Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
         galley,
-        BG_APP,
+        fg,
     );
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -3173,7 +3176,7 @@ fn compact_inline_btn(ui: &mut Ui, id_salt: &str, label: &str, tint: Color32) ->
     let hov = ui
         .ctx()
         .animate_bool_with_time(Id::new(id_salt), resp.hovered(), 0.12);
-    let fill = lerp_color(Color32::from_rgb(26, 33, 44), tint.linear_multiply(0.18), hov);
+    let fill = lerp_color(BG_CONTROL, tint.linear_multiply(0.22), hov);
     let border = lerp_color(tint.linear_multiply(0.45), tint, hov);
     ui.painter().rect_filled(rect, Rounding::same(5.5), fill);
     ui.painter()
@@ -3261,14 +3264,14 @@ fn studio_multi_device_row(
 
     let (badge_bg, badge_border, badge_text) = match badge_tone {
         BadgeTone::Cyan => (
-            Color32::from_rgb(16, 42, 34),
+            Color32::from_rgb(24, 40, 32),
             STATUS_SUCCESS,
             Color32::from_rgb(167, 243, 208),
         ),
         BadgeTone::Amber => (
-            Color32::from_rgb(60, 34, 10),
+            Color32::from_rgb(48, 32, 16),
             ACCENT_AMBER,
-            Color32::from_rgb(254, 215, 170),
+            Color32::from_rgb(245, 220, 178),
         ),
         BadgeTone::Slate => (
             BG_WELL,
@@ -3296,7 +3299,7 @@ fn studio_multi_device_row(
                         7.5 + wave * 5.0,
                         Stroke::new(
                             1.4_f32,
-                            Color32::from_rgba_unmultiplied(34, 211, 238, wave_alpha),
+                            Color32::from_rgba_unmultiplied(234, 200, 158, wave_alpha),
                         ),
                     );
                 }
@@ -3439,7 +3442,7 @@ fn studio_multi_device_row(
                         ui,
                         &format!("{id_salt}_snd_set"),
                         "Open Sound Settings",
-                        Color32::from_rgb(203, 213, 225),
+                        TEXT_PRIMARY,
                     ) {
                         rec.sound_settings_clicked = true;
                     }
@@ -3450,7 +3453,7 @@ fn studio_multi_device_row(
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_space(20.0);
-                    let arrow = if expanded { "▾" } else { "▸" };
+                    let arrow = if expanded { "v" } else { ">" };
                     let link_resp = ui
                         .add(
                             Label::new(
@@ -3481,7 +3484,7 @@ fn studio_multi_device_row(
                                         RichText::new(diag_line)
                                             .size(10.2)
                                             .family(FontFamily::Monospace)
-                                            .color(Color32::from_rgb(192, 204, 220)),
+                                            .color(TEXT_MUTED),
                                     )
                                     .wrap(),
                                 );

@@ -5,25 +5,20 @@ use eframe::egui::{
     RichText, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::app_ui::{
+    paint_ambient_silk_waves, ACCENT_AMBER, ACCENT_CYAN, BG_APP, BG_CARD, BG_CARD_LOW, BG_CONTROL,
+    BG_HOVER, BG_SUBCARD, BG_WELL, BORDER_LINE, ON_PRIMARY, STATUS_SUCCESS, TEXT_DIM, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
 use crate::audio_router::{estimate_picks_alignment, SetupPreviewTiming};
-use crate::brand_icon::paint_brand_logo;
+use crate::brand_icon::paint_studio_brand_mark;
 use crate::models::{
     AppSettings, AudioDeviceInfo, ConfiguredSpeakerPick, LayoutProfile, OutputBus, SpeakerRole,
 };
 
-const BG_APP: Color32 = Color32::from_rgb(15, 17, 21); // #0F1115
-const BG_CARD: Color32 = Color32::from_rgb(23, 27, 34); // #171B22
-const BG_CARD_LOW: Color32 = Color32::from_rgb(18, 22, 29);
-const BG_WELL: Color32 = Color32::from_rgb(13, 16, 21);
-const BG_CTRL: Color32 = Color32::from_rgb(30, 36, 46);
-const BORDER_LINE: Color32 = Color32::from_rgb(37, 44, 56); // #252C38
-const BORDER_HOVER: Color32 = Color32::from_rgb(64, 78, 98);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238); // #22D3EE
-const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
-const STATUS_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252); // #F8FAFC
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8
-const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
+const BG_CTRL: Color32 = BG_CONTROL;
+const BORDER_HOVER: Color32 = BG_HOVER;
+const STATUS_GREEN: Color32 = STATUS_SUCCESS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PickerStep {
@@ -170,6 +165,9 @@ impl ProfilePickerState {
         egui::CentralPanel::default()
             .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(20.0, 14.0)))
             .show(ctx, |ui| {
+                let r = ui.max_rect();
+                paint_ambient_silk_waves(ui.painter_at(r), r, true);
+                paint_ambient_silk_waves(ui.painter_at(r), r, false);
                 match self.step {
                     PickerStep::ChooseProfile => {
                         action = self.render_choose_profile(ui, settings, &avail, hfp_only_bt, reduced_motion);
@@ -213,7 +211,7 @@ impl ProfilePickerState {
                     // Top header bar
                     ui.horizontal(|ui| {
                         let t_now = ui.ctx().input(|i| i.time) as f32;
-                        paint_brand_logo(ui, "picker_logo", Vec2::new(30.0, 30.0), bt_cnt > 0, t_now, reduced_motion);
+                        paint_studio_brand_mark(ui, "picker_logo", Vec2::new(34.0, 34.0), bt_cnt > 0, t_now, reduced_motion);
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(
@@ -407,7 +405,7 @@ impl ProfilePickerState {
                     }
                     ui.add_space(6.0);
                     let t_now = ui.ctx().input(|i| i.time) as f32;
-                    paint_brand_logo(ui, "place_logo", Vec2::new(22.0, 22.0), false, t_now, reduced_motion);
+                    paint_studio_brand_mark(ui, "place_logo", Vec2::new(24.0, 24.0), false, t_now, reduced_motion);
                     ui.label(
                         RichText::new(self.selected_profile.label())
                             .size(15.5)
@@ -629,7 +627,7 @@ impl ProfilePickerState {
                                             let test_bus = active_buses.first().copied().unwrap_or(OutputBus::Both);
 
                                             let row_bg = if in_active_slot {
-                                                Color32::from_rgb(18, 36, 46)
+                                                Color32::from_rgb(42, 33, 24)
                                             } else {
                                                 BG_CARD_LOW
                                             };
@@ -864,8 +862,8 @@ impl ProfilePickerState {
 
         let center = stage_rect.center();
         let rad = stage_w.min(stage_h) * 0.36;
-        p.circle_stroke(center, rad, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 28)));
-        p.circle_stroke(center, rad * 0.58, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 22)));
+        p.circle_stroke(center, rad, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(234, 200, 158, 34)));
+        p.circle_stroke(center, rad * 0.58, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(169, 158, 146, 26)));
 
         // Subtle listener head/chair silhouette in the center
         if self.selected_profile != LayoutProfile::Custom {
@@ -959,11 +957,11 @@ impl ProfilePickerState {
             }
 
             let fill = if selected {
-                Color32::from_rgb(20, 38, 49)
+                Color32::from_rgb(44, 34, 24)
             } else if has_dev {
-                BG_CARD_LOW
+                BG_SUBCARD
             } else {
-                Color32::from_rgb(16, 19, 25)
+                BG_CARD_LOW
             };
             let stroke_col = if selected {
                 accent
@@ -1414,9 +1412,9 @@ fn profile_card(
     let p = ui.painter();
 
     let bg = if selected {
-        Color32::from_rgb(20, 34, 44)
+        Color32::from_rgb(42, 33, 24)
     } else if hovered {
-        Color32::from_rgb(27, 32, 42)
+        BG_SUBCARD
     } else {
         BG_CARD
     };
@@ -1427,8 +1425,8 @@ fn profile_card(
     } else {
         BORDER_LINE
     };
-    p.rect_filled(rect, Rounding::same(12.0), bg);
-    p.rect_stroke(rect, Rounding::same(12.0), Stroke::new(if selected { 1.7_f32 } else { 1.0_f32 }, border));
+    p.rect_filled(rect, Rounding::same(14.0), bg);
+    p.rect_stroke(rect, Rounding::same(14.0), Stroke::new(if selected { 1.7_f32 } else { 1.0_f32 }, border));
 
     // Mini painted speaker diagram at top of card
     let diag = Rect::from_min_size(
@@ -1479,7 +1477,7 @@ fn draw_mini_diagram(p: &egui::Painter, r: Rect, prof: LayoutProfile, accent: Co
         p.circle_filled(pt, rad, col);
         p.circle_stroke(pt, rad + 2.0, Stroke::new(1.0_f32, col.linear_multiply(0.32)));
     };
-    p.circle_stroke(c, r.height() * 0.34, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 30)));
+    p.circle_stroke(c, r.height() * 0.34, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(169, 158, 146, 36)));
     match prof {
         LayoutProfile::Auto => {
             dot(0.30, 0.42, ACCENT_CYAN, 4.5);
@@ -1529,28 +1527,28 @@ fn draw_mini_diagram(p: &egui::Painter, r: Rect, prof: LayoutProfile, accent: Co
 }
 
 fn pill_btn(ui: &mut Ui, label: &str, accent: Color32, active: bool) -> bool {
-    let fg = if active { BG_APP } else { TEXT_PRIMARY };
+    let fg = if active { ON_PRIMARY } else { TEXT_PRIMARY };
     let bg = if active { accent } else { BG_CTRL };
     let border = if active { accent } else { BORDER_LINE };
     let btn = egui::Button::new(RichText::new(label).size(11.3).strong().color(fg))
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(99.0))
         .min_size(Vec2::new(0.0, 28.0));
     ui.add(btn).clicked()
 }
 
 fn primary_btn(ui: &mut Ui, label: &str, accent: Color32) -> bool {
-    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(BG_APP))
+    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(ON_PRIMARY))
         .fill(accent)
         .stroke(Stroke::new(1.0_f32, accent))
-        .rounding(Rounding::same(9.0))
+        .rounding(Rounding::same(99.0))
         .min_size(Vec2::new(0.0, 32.0));
     ui.add(btn).clicked()
 }
 
 fn count_chip(ui: &mut Ui, count: usize, active: bool) -> bool {
-    let fg = if active { BG_APP } else { TEXT_PRIMARY };
+    let fg = if active { ON_PRIMARY } else { TEXT_PRIMARY };
     let bg = if active { ACCENT_AMBER } else { BG_CTRL };
     let btn = egui::Button::new(RichText::new(format!("{count}")).size(11.2).strong().color(fg))
         .fill(bg)
