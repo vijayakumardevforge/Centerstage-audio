@@ -17,6 +17,10 @@
   <a href="#license">License</a>
 </p>
 
+<p align="center">
+  Developed by <a href="https://github.com/vijayakumardevforge"><strong>vijayakumardevforge</strong></a> and <a href="https://github.com/RajKumar-008"><strong>RajKumar-008</strong></a>
+</p>
+
 ---
 
 ## Overview
