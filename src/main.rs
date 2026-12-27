@@ -8,6 +8,7 @@ mod device_setup;
 mod dsp;
 mod media_decoder;
 mod models;
+mod profile_picker;
 mod settings_store;
 mod video_player;
 

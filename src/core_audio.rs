@@ -19,13 +19,13 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_O
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient,
-    IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE,
-    DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
+    IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
+    IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{
@@ -564,6 +564,58 @@ pub fn open_windows_sound_settings() {
     }
 }
 
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+#[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfigWin7: windows_core::IUnknown {
+    fn get_mix_format(&self, _id: PCWSTR, _fmt: *mut *mut WAVEFORMATEX) -> HRESULT;
+    fn get_device_format(&self, _id: PCWSTR, _def: i32, _fmt: *mut *mut WAVEFORMATEX) -> HRESULT;
+    fn reset_device_format(&self, _id: PCWSTR) -> HRESULT;
+    fn set_device_format(&self, _id: PCWSTR, _a: *const WAVEFORMATEX, _b: *const WAVEFORMATEX) -> HRESULT;
+    fn get_processing_period(&self, _id: PCWSTR, _def: i32, _p1: *mut i64, _p2: *mut i64) -> HRESULT;
+    fn set_processing_period(&self, _id: PCWSTR, _p: *const i64) -> HRESULT;
+    fn get_share_mode(&self, _id: PCWSTR, _m: *mut u8) -> HRESULT;
+    fn set_share_mode(&self, _id: PCWSTR, _m: *const u8) -> HRESULT;
+    fn get_property_value(&self, _id: PCWSTR, _b: i32, _k: *const PROPERTYKEY, _v: *mut u8) -> HRESULT;
+    fn set_property_value(&self, _id: PCWSTR, _b: i32, _k: *const PROPERTYKEY, _v: *const u8) -> HRESULT;
+    fn set_default_endpoint(&self, wsz_device_id: PCWSTR, e_role: ERole) -> HRESULT;
+    fn set_endpoint_visibility(&self, _wsz_device_id: PCWSTR, _b_visible: i32) -> HRESULT;
+}
+
+pub fn get_default_render_endpoint_id() -> String {
+    let _com = ComGuard::enter();
+    let Ok(en) = create_enumerator() else {
+        return String::new();
+    };
+    unsafe {
+        if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
+            if let Ok(pw) = dev.GetId() {
+                return pwstr_to_string_and_free(pw);
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn set_default_render_endpoint(dev_id: &str) -> Result<(), String> {
+    if dev_id.is_empty() {
+        return Err("Empty endpoint ID".to_string());
+    }
+    let _com = ComGuard::enter();
+    let wide = to_wide(dev_id);
+    unsafe {
+        let cfg: IPolicyConfigWin7 = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .map_err(|e| format!("PolicyConfig unavailable: {e}"))?;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            let hr = cfg.set_default_endpoint(PCWSTR(wide.as_ptr()), role);
+            if hr.is_err() {
+                return Err(format!("SetDefaultEndpoint failed: 0x{:08X}", hr.0));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn unmute_render_endpoints(device_ids: &[String], min_volume_pct: i32) -> i32 {
     let _com = ComGuard::enter();
     let Ok(en) = create_enumerator() else {
@@ -850,9 +902,9 @@ pub fn open_low_latency_render_device_res(
         // Path B: Standard shared-mode initialization (first try event-driven if non-BT, then polling)
         let buf_hns: i64 = if is_bt {
             match latency_mode {
-                "ultra" | "low" => 240_000,
-                "smooth" | "safe" => 600_000,
-                _ => 340_000,
+                "ultra" | "low" => 640_000,
+                "smooth" | "safe" => 1_000_000,
+                _ => 800_000,
             }
         } else {
             match latency_mode {

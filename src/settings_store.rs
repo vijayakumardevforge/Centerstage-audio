@@ -128,9 +128,10 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
         *v = clamp(*v, 0.0, 450.0);
         true
     });
+    s.preferred_speaker_count = s.preferred_speaker_count.min(16);
     s.configured_speakers
         .retain(|p| !p.device_name.trim().is_empty() || !p.device_id.trim().is_empty());
-    s.woofer_crossover_hz = clamp(s.woofer_crossover_hz, 45.0, 250.0);
+    s.woofer_crossover_hz = clamp(s.woofer_crossover_hz, 40.0, 250.0);
     s.rear_low_pass_hz = clamp(s.rear_low_pass_hz, 2000.0, 19000.0);
     s.rear_ambient_mix = clamp(s.rear_ambient_mix, 0.0, 1.0);
 

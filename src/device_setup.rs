@@ -396,6 +396,7 @@ impl DeviceSetupState {
                     is_bluetooth: real_bt,
                     bt_mac: dev.map(|d| d.bt_mac.clone()).unwrap_or_default(),
                     role,
+                    output_bus: Default::default(),
                 });
             }
         };
@@ -668,6 +669,7 @@ impl DeviceSetupState {
                 is_bluetooth: false,
                 bt_mac: String::new(),
                 role,
+                output_bus: Default::default(),
             });
         }
         None
@@ -705,11 +707,14 @@ impl DeviceSetupState {
             return saved;
         }
         match role {
-            SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::MirrorAll => settings.external_gain_db,
+            SpeakerRole::FrontLR
+            | SpeakerRole::FrontLeft
+            | SpeakerRole::MonoAll
+            | SpeakerRole::MirrorAll => settings.external_gain_db,
             SpeakerRole::FrontRight => settings.front_right_gain_db,
             SpeakerRole::Center => settings.center_gain_db,
-            SpeakerRole::RearLeft => settings.rear_gain_db,
-            SpeakerRole::RearRight => settings.rear_right_gain_db,
+            SpeakerRole::SideLeft | SpeakerRole::RearLeft => settings.rear_gain_db,
+            SpeakerRole::SideRight | SpeakerRole::RearRight => settings.rear_right_gain_db,
             SpeakerRole::Subwoofer => settings.woofer_gain_db,
         }
     }
@@ -761,6 +766,7 @@ impl DeviceSetupState {
                 is_bluetooth: true,
                 bt_mac: entry.mac_address.clone(),
                 role,
+                output_bus: Default::default(),
             });
             return stop_action;
         }
@@ -853,6 +859,7 @@ impl DeviceSetupState {
                         is_bluetooth: false,
                         bt_mac: String::new(),
                         role: self.laptop_speaker_role,
+                        output_bus: Default::default(),
                     });
                 }
             }
@@ -1026,6 +1033,7 @@ impl DeviceSetupState {
                     is_bluetooth: false,
                     bt_mac: String::new(),
                     role: SpeakerRole::FrontLR,
+                    output_bus: Default::default(),
                 });
             }
             self.seeded_initial = true;
@@ -4384,6 +4392,7 @@ mod tests {
                 is_bluetooth: false,
                 bt_mac: String::new(),
                 role: SpeakerRole::FrontLR,
+                output_bus: Default::default(),
             },
             ConfiguredSpeakerPick {
                 device_id: "w2".to_string(),
@@ -4391,6 +4400,7 @@ mod tests {
                 is_bluetooth: false,
                 bt_mac: String::new(),
                 role: SpeakerRole::FrontLR,
+                output_bus: Default::default(),
             },
             ConfiguredSpeakerPick {
                 device_id: "bt1".to_string(),
@@ -4398,6 +4408,7 @@ mod tests {
                 is_bluetooth: true,
                 bt_mac: String::new(),
                 role: SpeakerRole::MirrorAll,
+                output_bus: Default::default(),
             },
             ConfiguredSpeakerPick {
                 device_id: "bt2".to_string(),
@@ -4405,6 +4416,7 @@ mod tests {
                 is_bluetooth: true,
                 bt_mac: String::new(),
                 role: SpeakerRole::MirrorAll,
+                output_bus: Default::default(),
             },
         ];
         let conflicts = detect_role_conflicts(picks.iter());
@@ -4615,6 +4627,7 @@ mod tests {
                 is_bluetooth: true,
                 bt_mac: String::new(),
                 role: SpeakerRole::RearLeft,
+                output_bus: Default::default(),
             },
             ConfiguredSpeakerPick {
                 device_id: "bt-off".to_string(),
@@ -4622,6 +4635,7 @@ mod tests {
                 is_bluetooth: true,
                 bt_mac: String::new(),
                 role: SpeakerRole::RearRight,
+                output_bus: Default::default(),
             },
         ];
 

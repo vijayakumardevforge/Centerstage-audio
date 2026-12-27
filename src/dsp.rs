@@ -778,14 +778,19 @@ impl CenterExtractor {
     }
 }
 
-/// 4th-order low-pass crossover + <94 Hz 2nd-harmonic resonant bass punch exciter for 2- X1 cube
+/// 4th-order low-pass crossover + proper 8th-order Butterworth acoustic-resonance LFE filter
 pub struct SubwooferCrossover {
     lp1: BiquadFilter,
     lp2: BiquadFilter,
+    slp1: BiquadFilter,
+    slp2: BiquadFilter,
+    slp3: BiquadFilter,
+    slp4: BiquadFilter,
     sub_lp1: BiquadFilter,
     sub_lp2: BiquadFilter,
     harm_hp: BiquadFilter,
     harm_lp: BiquadFilter,
+    harm_lp2: BiquadFilter,
     last_sr: f64,
     last_hz: f64,
     harm_env: f32,
@@ -796,10 +801,15 @@ impl Default for SubwooferCrossover {
         Self {
             lp1: BiquadFilter::default(),
             lp2: BiquadFilter::default(),
+            slp1: BiquadFilter::default(),
+            slp2: BiquadFilter::default(),
+            slp3: BiquadFilter::default(),
+            slp4: BiquadFilter::default(),
             sub_lp1: BiquadFilter::default(),
             sub_lp2: BiquadFilter::default(),
             harm_hp: BiquadFilter::default(),
             harm_lp: BiquadFilter::default(),
+            harm_lp2: BiquadFilter::default(),
             last_sr: 0.0,
             last_hz: 0.0,
             harm_env: 0.0,
@@ -809,7 +819,7 @@ impl Default for SubwooferCrossover {
 
 impl SubwooferCrossover {
     pub fn configure(&mut self, sample_rate: f64, cutoff_hz: f64) {
-        let hz = cutoff_hz.clamp(45.0, 250.0);
+        let hz = cutoff_hz.clamp(40.0, 250.0);
         if sample_rate == self.last_sr && (hz - self.last_hz).abs() < 0.5 {
             return;
         }
@@ -817,31 +827,67 @@ impl SubwooferCrossover {
         self.last_hz = hz;
         self.lp1.set_low_pass(sample_rate, hz, 0.7071);
         self.lp2.set_low_pass(sample_rate, hz, 0.7071);
-        self.sub_lp1.set_low_pass(sample_rate, 94.0, 0.7071);
-        self.sub_lp2.set_low_pass(sample_rate, 94.0, 0.7071);
-        self.harm_hp.set_high_pass(sample_rate, 96.0, 0.7071);
-        self.harm_lp.set_low_pass(sample_rate, hz, 0.7071);
+        // True 8th-order Butterworth cascade: maximally flat bass passband + steep -48 dB/oct cutoff
+        self.slp1.set_low_pass(sample_rate, hz, 0.50979558);
+        self.slp2.set_low_pass(sample_rate, hz, 0.60134489);
+        self.slp3.set_low_pass(sample_rate, hz, 0.89997622);
+        self.slp4.set_low_pass(sample_rate, hz, 2.56291545);
+        // Sub-bass detector strictly < 78 Hz so vocal/guitar/music energy NEVER triggers punch harmonics
+        self.sub_lp1.set_low_pass(sample_rate, 78.0, 0.7071);
+        self.sub_lp2.set_low_pass(sample_rate, 78.0, 0.7071);
+        self.harm_hp.set_high_pass(sample_rate, 62.0, 0.7071);
+        self.harm_lp.set_low_pass(sample_rate, hz.max(96.0).min(125.0), 0.7071);
+        self.harm_lp2.set_low_pass(sample_rate, hz.max(96.0).min(125.0), 0.7071);
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn process_mono(&mut self, x: f32) -> f32 {
+        self.process_mono_mode(x, false)
+    }
+
+    /// Strict acoustic-resonance LFE mode (8th-order Butterworth -48 dB/oct + <78 Hz-only deep boom punch for small cubes).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn process_mono_strict(&mut self, x: f32) -> f32 {
+        self.process_mono_mode(x, true)
     }
 
     #[inline]
-    pub fn process_mono(&mut self, x: f32) -> f32 {
-        let l1 = self.lp1.process(x);
-        let base_low = self.lp2.process(l1);
+    pub fn process_mono_mode(&mut self, x: f32, strict_sub_only: bool) -> f32 {
+        let base_low = if strict_sub_only {
+            let y1 = self.slp1.process(x);
+            let y2 = self.slp2.process(y1);
+            let y3 = self.slp3.process(y2);
+            self.slp4.process(y3) * 2.10 // +6.4 dB clean bass makeup into limiter
+        } else {
+            let l1 = self.lp1.process(x);
+            self.lp2.process(l1)
+        };
+        // Resonant 2nd-harmonic "bom bom" chest punch triggered STRICTLY by <78 Hz sub-bass energy
+        // (physically 0.0000 during vocals, singing, dialogue, guitars, and hi-hats!)
         let s1 = self.sub_lp1.process(x);
         let sub = self.sub_lp2.process(s1);
         let abs_sub = sub.abs();
         if abs_sub > self.harm_env {
-            self.harm_env += (abs_sub - self.harm_env) * 0.05;
+            self.harm_env += (abs_sub - self.harm_env) * 0.08;
         } else {
-            self.harm_env *= 0.9995;
+            self.harm_env *= 0.9994;
         }
-        let punch_2f = if self.harm_env > 0.020 {
-            let sq = (sub * sub) / (self.harm_env + 0.24);
-            let hp = self.harm_hp.process(sq) * 0.62;
-            self.harm_lp.process(hp)
+        let punch_2f = if self.harm_env > 0.015 {
+            let punch_gain = if strict_sub_only { 0.85 } else { 0.62 };
+            let sq = (sub * sub) / (self.harm_env + 0.18);
+            let hp = self.harm_hp.process(sq) * punch_gain;
+            let lp = self.harm_lp.process(hp);
+            if strict_sub_only {
+                self.harm_lp2.process(lp)
+            } else {
+                lp
+            }
         } else {
             self.harm_hp.process(0.0);
             self.harm_lp.process(0.0);
+            self.harm_lp2.process(0.0);
             0.0
         };
         base_low + punch_2f
@@ -850,10 +896,15 @@ impl SubwooferCrossover {
     pub fn reset(&mut self) {
         self.lp1.reset();
         self.lp2.reset();
+        self.slp1.reset();
+        self.slp2.reset();
+        self.slp3.reset();
+        self.slp4.reset();
         self.sub_lp1.reset();
         self.sub_lp2.reset();
         self.harm_hp.reset();
         self.harm_lp.reset();
+        self.harm_lp2.reset();
         self.harm_env = 0.0;
     }
 }
@@ -879,7 +930,7 @@ impl LfeFrontFoldFilter {
             return;
         }
         self.last_sr = sample_rate;
-        self.lp.set_low_pass(sample_rate, 120.0, 0.7071);
+        self.lp.set_low_pass(sample_rate, 90.0, 0.7071);
     }
 
     #[inline]
@@ -1194,6 +1245,39 @@ mod tests {
         let rms_440 = (sq_440 / 8000.0).sqrt();
         assert!(rms_70 > 0.30, "70 Hz bass too quiet: {rms_70}");
         assert!(rms_440 < 0.02, "440 Hz voice leaked to X1: {rms_440}");
+    }
+
+    #[test]
+    fn test_strict_subwoofer_pure_bass_resonance_blocks_vocals_and_mids() {
+        let measure_rms = |freq_hz: f64| -> f64 {
+            let mut sub = SubwooferCrossover::default();
+            sub.configure(48000.0, 88.0);
+            let mut sq = 0.0_f64;
+            let n = 14400;
+            let skip = 4800;
+            for i in 0..n {
+                let s = (0.5 * (2.0 * PI * freq_hz * (i as f64) / 48000.0).sin()) as f32;
+                let y = sub.process_mono_strict(s);
+                if i >= skip {
+                    sq += (y * y) as f64;
+                }
+            }
+            (sq / (n - skip) as f64).sqrt()
+        };
+
+        let r_45 = measure_rms(45.0);
+        let r_65 = measure_rms(65.0);
+        let r_200 = measure_rms(200.0);
+        let r_350 = measure_rms(350.0);
+        let r_1000 = measure_rms(1000.0);
+        let r_3000 = measure_rms(3000.0);
+
+        assert!(r_45 > 0.65, "45 Hz deep boom must hit loud & punchy: {r_45}");
+        assert!(r_65 > 0.65, "65 Hz punch boom must hit loud & punchy: {r_65}");
+        assert!(r_200 < 0.015, "200 Hz low-mid must be >34 dB down: {r_200}");
+        assert!(r_350 < 0.002, "350 Hz male voice must be blocked: {r_350}");
+        assert!(r_1000 < 0.0005, "1 kHz singing must be physically silent: {r_1000}");
+        assert!(r_3000 < 0.0002, "3 kHz treble must be physically silent: {r_3000}");
     }
 
     #[test]

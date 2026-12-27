@@ -2,6 +2,62 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum LayoutProfile {
+    #[default]
+    Auto,
+    CombineAllMono,
+    Stereo20,
+    Surround51,
+    Surround71,
+    Custom,
+}
+
+impl LayoutProfile {
+    #[allow(dead_code)]
+    pub const ALL: [LayoutProfile; 6] = [
+        LayoutProfile::Auto,
+        LayoutProfile::CombineAllMono,
+        LayoutProfile::Stereo20,
+        LayoutProfile::Surround51,
+        LayoutProfile::Surround71,
+        LayoutProfile::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutProfile::Auto => "Auto Detect",
+            LayoutProfile::CombineAllMono => "Combine All (Mono)",
+            LayoutProfile::Stereo20 => "Stereo (2.0)",
+            LayoutProfile::Surround51 => "5.1 Surround",
+            LayoutProfile::Surround71 => "7.1 Surround",
+            LayoutProfile::Custom => "Custom Stage",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            LayoutProfile::Auto => "Auto",
+            LayoutProfile::CombineAllMono => "Mono All",
+            LayoutProfile::Stereo20 => "Stereo 2.0",
+            LayoutProfile::Surround51 => "5.1",
+            LayoutProfile::Surround71 => "7.1",
+            LayoutProfile::Custom => "Custom",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            LayoutProfile::Auto => "Automatically picks roles for connected wired, built-in, and Bluetooth speakers and opens the dashboard.",
+            LayoutProfile::CombineAllMono => "Plays the exact same synchronized mono audio on every connected speaker — skips setup and jumps straight to the dashboard.",
+            LayoutProfile::Stereo20 => "Visual Left & Right speaker setup. Add Center or stack multiple devices onto Left or Right.",
+            LayoutProfile::Surround51 => "Interactive 5.1 room layout (FL, FC, FR, RL, RR, Sub/LFE) with multi-device stacking per channel.",
+            LayoutProfile::Surround71 => "Interactive 7.1 room layout (FL, FC, FR, SL, SR, BL, BR, Sub/LFE) with multi-device stacking per channel.",
+            LayoutProfile::Custom => "Freely place or stack any available devices onto any channel, including Subwoofer (bass only) or Mono All.",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
 pub enum SpeakerRole {
     #[default]
@@ -9,29 +65,36 @@ pub enum SpeakerRole {
     FrontLeft,
     FrontRight,
     Center,
+    SideLeft,
+    SideRight,
     RearLeft,
     RearRight,
     Subwoofer,
+    MonoAll,
     MirrorAll,
 }
 
 impl SpeakerRole {
-    pub const ALL: [SpeakerRole; 8] = [
+    pub const ALL: [SpeakerRole; 11] = [
         SpeakerRole::FrontLR,
         SpeakerRole::FrontLeft,
         SpeakerRole::FrontRight,
         SpeakerRole::Center,
+        SpeakerRole::SideLeft,
+        SpeakerRole::SideRight,
         SpeakerRole::RearLeft,
         SpeakerRole::RearRight,
         SpeakerRole::Subwoofer,
+        SpeakerRole::MonoAll,
         SpeakerRole::MirrorAll,
     ];
 
-    pub const LAPTOP_OPTIONS: [SpeakerRole; 4] = [
+    pub const LAPTOP_OPTIONS: [SpeakerRole; 5] = [
         SpeakerRole::Center,
         SpeakerRole::FrontLR,
         SpeakerRole::FrontLeft,
         SpeakerRole::FrontRight,
+        SpeakerRole::MonoAll,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,9 +103,12 @@ impl SpeakerRole {
             SpeakerRole::FrontLeft => "Front Left",
             SpeakerRole::FrontRight => "Front Right",
             SpeakerRole::Center => "Center (Dialogue)",
-            SpeakerRole::RearLeft => "Rear Left",
-            SpeakerRole::RearRight => "Rear Right",
-            SpeakerRole::Subwoofer => "Subwoofer (LFE)",
+            SpeakerRole::SideLeft => "Side Left",
+            SpeakerRole::SideRight => "Side Right",
+            SpeakerRole::RearLeft => "Rear / Back Left",
+            SpeakerRole::RearRight => "Rear / Back Right",
+            SpeakerRole::Subwoofer => "Subwoofer (LFE Bass Only)",
+            SpeakerRole::MonoAll => "Combine All (Mono)",
             SpeakerRole::MirrorAll => "Mirror All",
         }
     }
@@ -53,9 +119,12 @@ impl SpeakerRole {
             SpeakerRole::FrontLeft => "Front L",
             SpeakerRole::FrontRight => "Front R",
             SpeakerRole::Center => "Center",
+            SpeakerRole::SideLeft => "Side L",
+            SpeakerRole::SideRight => "Side R",
             SpeakerRole::RearLeft => "Rear L",
             SpeakerRole::RearRight => "Rear R",
             SpeakerRole::Subwoofer => "Sub (LFE)",
+            SpeakerRole::MonoAll => "Mono All",
             SpeakerRole::MirrorAll => "Mirror All",
         }
     }
@@ -66,10 +135,40 @@ impl SpeakerRole {
             SpeakerRole::FrontLeft => "fl",
             SpeakerRole::FrontRight => "fr",
             SpeakerRole::Center => "fc",
+            SpeakerRole::SideLeft => "sl",
+            SpeakerRole::SideRight => "sr",
             SpeakerRole::RearLeft => "sl",
             SpeakerRole::RearRight => "sr",
             SpeakerRole::Subwoofer => "lfe",
+            SpeakerRole::MonoAll => "sync",
             SpeakerRole::MirrorAll => "wired_stereo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
+pub enum OutputBus {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl OutputBus {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            OutputBus::Both => "L+R",
+            OutputBus::Left => "L",
+            OutputBus::Right => "R",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn long_label(self) -> &'static str {
+        match self {
+            OutputBus::Both => "Both (L+R)",
+            OutputBus::Left => "Left Only (L)",
+            OutputBus::Right => "Right Only (R)",
         }
     }
 }
@@ -82,6 +181,8 @@ pub struct ConfiguredSpeakerPick {
     pub is_bluetooth: bool,
     pub bt_mac: String,
     pub role: SpeakerRole,
+    #[serde(default)]
+    pub output_bus: OutputBus,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,6 +191,8 @@ pub struct ActiveSpeakerStatus {
     pub device_id: String,
     pub device_name: String,
     pub role: SpeakerRole,
+    #[serde(default)]
+    pub output_bus: OutputBus,
     pub is_bluetooth: bool,
     pub path_latency_ms: f64,
     pub applied_delay_ms: f64,
@@ -176,6 +279,14 @@ impl Default for EqSettings {
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
     pub device_configured: bool,
+    #[serde(default)]
+    pub layout_profile: LayoutProfile,
+    #[serde(default = "default_true")]
+    pub ask_profile_on_launch: bool,
+    #[serde(default)]
+    pub preferred_speaker_count: u8,
+    #[serde(default = "default_true")]
+    pub strict_sub_only: bool,
     pub show_technical_details: bool,
     pub laptop_manufacturer: String,
     pub laptop_os_info: String,
@@ -276,6 +387,10 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             device_configured: false,
+            layout_profile: LayoutProfile::Auto,
+            ask_profile_on_launch: true,
+            preferred_speaker_count: 0,
+            strict_sub_only: true,
             show_technical_details: false,
             laptop_manufacturer: String::new(),
             laptop_os_info: String::new(),
@@ -302,14 +417,14 @@ impl Default for AppSettings {
             enable_woofer: true,
             rear_gain_db: 0.0,
             rear_right_gain_db: 0.0,
-            woofer_gain_db: 2.0,
+            woofer_gain_db: 4.0,
             rear_delay_ms: 0.0,
             rear_right_delay_ms: 0.0,
             woofer_delay_ms: 0.0,
             mute_rear: false,
             mute_rear_right: false,
             mute_woofer: false,
-            woofer_crossover_hz: 175.0,
+            woofer_crossover_hz: 88.0,
             rear_low_pass_hz: 12000.0,
             rear_ambient_mix: 0.0,
             live_stereo_surround: true,
@@ -505,6 +620,73 @@ pub struct AutoSyncStatus {
     pub measured_bt_ms: f64,
     pub summary_message: String,
     pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Test30sChannelResult {
+    pub channel_label: String,
+    pub device_name: String,
+    pub role_short: String,
+    pub target_hz: f64,
+    pub measured_hz: f64,
+    pub freq_err_hz: f64,
+    pub snr_db: f64,
+    pub spikes: u32,
+    pub bt_glitches: u32,
+    pub passed: bool,
+    pub is_sub: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Test30sLatencyRound {
+    pub round: u8,
+    pub device_name: String,
+    pub diff_ms: f64,
+    pub extra_air_ms: f64,
+    pub snr_lap: f64,
+    pub snr_bt: f64,
+    pub valid: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Test30sStatus {
+    pub running: bool,
+    pub completed: bool,
+    pub cancelled: bool,
+    pub used_mic: bool,
+    pub mic_name: String,
+    pub phase: String,
+    pub phase_label: String,
+    pub elapsed_sec: f64,
+    pub total_sec: f64,
+    pub active_channel: String,
+    pub active_target_hz: f64,
+    pub latest_measured_hz: f64,
+    pub latest_snr_db: f64,
+    pub underruns: u32,
+    pub overruns: u32,
+    pub pad_zero_hits: u32,
+    pub drift_ppm: f64,
+    pub mean_diff_ms: f64,
+    pub jitter_ms: f64,
+    pub channel_results: Vec<Test30sChannelResult>,
+    pub latency_rounds: Vec<Test30sLatencyRound>,
+    pub adjustments: Vec<String>,
+    pub recommended_latency_mode: String,
+    pub summary: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Test30sAdjustment {
+    pub calibrated_offsets_ms: BTreeMap<String, f64>,
+    pub latency_mode: Option<String>,
+    pub woofer_crossover_hz: Option<f64>,
+    pub reset_manual_trims: bool,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
