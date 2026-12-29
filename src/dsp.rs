@@ -643,7 +643,8 @@ impl CenterExtractor {
         let m = mid_e.sqrt();
         let s = side_e.sqrt();
         let denom = m + s + 1e-6;
-        let sharpness = 0.85 + focus * 0.55;
+        // Sharpness >= 1.04 keeps hard-panned Left (1,0) and Right (0,1) at 0.0 across all focus settings.
+        let sharpness = 1.04 + focus * 0.46;
         let ratio = ((m - s * sharpness) / denom).clamp(0.0, 1.0);
         let exp = 0.7 + focus * 1.4;
         ratio.powf(exp)
@@ -663,8 +664,8 @@ impl CenterExtractor {
         self.fft.forward(&mut self.re_l, &mut self.im_l);
         self.fft.forward(&mut self.re_r, &mut self.im_r);
 
-        // Sharpness > 1.0 above focus 0.63 rejects pure hard L/R to 0.0000 while keeping stereo speech clean
-        let sharpness = 0.78 + focus * 0.35;
+        // Sharpness >= 1.02 rejects pure hard L/R to 0.0000 across all focus values while keeping stereo speech clean
+        let sharpness = 1.02 + focus * 0.30;
         let exponent = 0.45 + focus * 0.65;
         let energy_scale = 1.0 / (FFT_SIZE as f32 * 0.25);
 
@@ -1217,6 +1218,28 @@ mod tests {
         }
         let residual_rms = (residual_sq / 5500.0).sqrt();
         assert!(residual_rms < 0.01, "STFT group delay mismatch residual too high: {residual_rms}");
+    }
+
+    #[test]
+    fn test_center_extractor_zero_hard_lr_bleed_across_focus() {
+        for algo in ["fast_center", "gate_center", "stft_center"] {
+            for focus in [0.25_f32, 0.65, 1.0] {
+                let mut ce = CenterExtractor::default();
+                let mut sq = 0.0_f64;
+                for i in 0..8000 {
+                    let s = (0.5 * (2.0 * PI * 440.0 * (i as f64) / 48000.0).sin()) as f32;
+                    let o = ce.process_sample(s, 0.0, algo, focus);
+                    if i > 2500 {
+                        sq += (o * o) as f64;
+                    }
+                }
+                let rms = (sq / 5500.0).sqrt();
+                assert!(
+                    rms < 0.01,
+                    "Hard left bled into Center ({algo}, focus={focus}): rms={rms}"
+                );
+            }
+        }
     }
 
     #[test]

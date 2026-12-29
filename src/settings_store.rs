@@ -102,17 +102,17 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.center_focus = clamp(s.center_focus, 0.0, 1.0);
     s.master_volume = clamp(s.master_volume, 0.0, 1.25);
-    s.center_gain_db = clamp(s.center_gain_db, -24.0, 15.0);
-    s.external_gain_db = clamp(s.external_gain_db, -24.0, 12.0);
-    s.front_right_gain_db = clamp(s.front_right_gain_db, -24.0, 12.0);
-    s.rear_gain_db = clamp(s.rear_gain_db, -24.0, 15.0);
-    s.rear_right_gain_db = clamp(s.rear_right_gain_db, -24.0, 15.0);
-    s.woofer_gain_db = clamp(s.woofer_gain_db, -24.0, 15.0);
+    s.center_gain_db = clamp(s.center_gain_db, -24.0, 18.0);
+    s.external_gain_db = clamp(s.external_gain_db, -24.0, 18.0);
+    s.front_right_gain_db = clamp(s.front_right_gain_db, -24.0, 18.0);
+    s.rear_gain_db = clamp(s.rear_gain_db, -24.0, 18.0);
+    s.rear_right_gain_db = clamp(s.rear_right_gain_db, -24.0, 18.0);
+    s.woofer_gain_db = clamp(s.woofer_gain_db, -24.0, 18.0);
     s.device_gains_db.retain(|k, v| {
         if k.trim().is_empty() || !v.is_finite() {
             return false;
         }
-        *v = clamp(*v, -24.0, 15.0);
+        *v = clamp(*v, -24.0, 18.0);
         true
     });
     s.center_bleed_ext = clamp(s.center_bleed_ext, 0.0, 1.0);
@@ -203,5 +203,12 @@ mod tests {
         assert_eq!(norm.rear_right_gain_db, 0.0);
         assert_eq!(norm.center_gain_db, 1.0);
         assert_eq!(norm.woofer_gain_db, 2.0);
+    }
+
+    #[test]
+    fn test_virtual_master_output_defaults_false_on_legacy_json() {
+        let parsed: AppSettings = serde_json::from_str(r#"{"DeviceConfigured": true}"#).unwrap();
+        assert!(!parsed.virtual_master_output);
+        assert!(parsed.virtual_master_prev_default_id.is_empty());
     }
 }

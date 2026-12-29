@@ -279,6 +279,8 @@ impl Default for EqSettings {
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
     pub device_configured: bool,
+    #[serde(default = "default_false")]
+    pub seen_instruction_screen: bool,
     #[serde(default)]
     pub layout_profile: LayoutProfile,
     #[serde(default = "default_true")]
@@ -360,8 +362,18 @@ pub struct AppSettings {
     pub latency_mode: String,
     pub auto_sync_enabled: bool,
     #[serde(default = "default_false")]
+    pub virtual_master_output: bool,
+    #[serde(default)]
+    pub virtual_master_prev_default_id: String,
+    #[serde(default = "default_false")]
     pub strict_isolation_v1: bool,
+    #[serde(default = "default_false")]
+    pub test_calibration_locked: bool,
+    #[serde(default)]
+    pub test_calibrated_summary: String,
     pub calibrated_device_offsets_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub scanned_device_channels: BTreeMap<String, i32>,
 
     pub laptop_eq: EqSettings,
     pub matrix: RoutingMatrix,
@@ -387,6 +399,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             device_configured: false,
+            seen_instruction_screen: false,
             layout_profile: LayoutProfile::Auto,
             ask_profile_on_launch: true,
             preferred_speaker_count: 0,
@@ -445,12 +458,29 @@ impl Default for AppSettings {
             laptop_delay_ms: 0.0,
             latency_mode: "balanced".to_string(),
             auto_sync_enabled: true,
+            virtual_master_output: false,
+            virtual_master_prev_default_id: String::new(),
             strict_isolation_v1: true,
+            test_calibration_locked: false,
+            test_calibrated_summary: String::new(),
             calibrated_device_offsets_ms: BTreeMap::new(),
+            scanned_device_channels: BTreeMap::new(),
             laptop_eq: EqSettings::default(),
             matrix: RoutingMatrix::strict_theater_51(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VirtualBridgeCableInfo {
+    pub render_id: String,
+    pub render_name: String,
+    pub render_channels: i32,
+    #[allow(dead_code)]
+    pub capture_id: String,
+    #[allow(dead_code)]
+    pub capture_name: String,
+    pub driver_label: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -482,6 +512,35 @@ pub struct AudioDeviceInfo {
 impl AudioDeviceInfo {
     pub fn is_active(&self) -> bool {
         self.state_bits == 0 || self.state_bits == 1
+    }
+}
+
+/// Stable key used to store per-device physical channel overrides (`1-ch Mono` vs `2-ch L/R`).
+pub fn device_channel_override_key(dev: &AudioDeviceInfo) -> String {
+    if !dev.bt_mac.trim().is_empty() {
+        format!("bt:{}", dev.bt_mac.trim().to_ascii_uppercase())
+    } else {
+        dev.id.trim().to_ascii_lowercase()
+    }
+}
+
+/// Applies persisted user/scanner physical channel overrides to enumerated audio endpoints.
+pub fn apply_scanned_device_channels(
+    devices: &mut [AudioDeviceInfo],
+    overrides: &BTreeMap<String, i32>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    for dev in devices {
+        if dev.flow != "render" {
+            continue;
+        }
+        let bt_key = device_channel_override_key(dev);
+        let id_key = dev.id.trim().to_ascii_lowercase();
+        if let Some(&ch) = overrides.get(&bt_key).or_else(|| overrides.get(&id_key)) {
+            dev.channels = ch.clamp(1, 8);
+        }
     }
 }
 
@@ -678,6 +737,165 @@ pub struct Test30sStatus {
     pub recommended_latency_mode: String,
     pub summary: String,
     pub error: String,
+    pub max_rounds_per_bt: u8,
+    pub converged_early: bool,
+    pub quiet_mic_bt_names: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum RoutingPresetChoice {
+    Strict51,
+    MirrorAll,
+    FrontOnly,
+    SwapLR,
+}
+
+impl RoutingPresetChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoutingPresetChoice::Strict51 => "Strict 5.1 Split",
+            RoutingPresetChoice::MirrorAll => "Mirror All",
+            RoutingPresetChoice::FrontOnly => "Front L/R Only",
+            RoutingPresetChoice::SwapLR => "Swap Front L <-> R",
+        }
+    }
+}
+
+/// Recommends the best 5.1/7.1 channel routing preset matching the user's connected/configured channels.
+pub fn recommended_routing_preset_for_setup(s: &AppSettings) -> RoutingPresetChoice {
+    if s.layout_profile == LayoutProfile::CombineAllMono
+        || s.configured_speakers
+            .iter()
+            .any(|p| matches!(p.role, SpeakerRole::MonoAll | SpeakerRole::MirrorAll))
+    {
+        return RoutingPresetChoice::MirrorAll;
+    }
+
+    let has_front_lr = s.configured_speakers.iter().any(|p| {
+        matches!(
+            p.role,
+            SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::FrontRight
+        )
+    }) || !s.external_device_id.is_empty()
+        || (s.enable_laptop_speaker
+            && matches!(
+                s.laptop_speaker_role,
+                SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::FrontRight
+            ));
+
+    let has_center = s
+        .configured_speakers
+        .iter()
+        .any(|p| p.role == SpeakerRole::Center)
+        || (s.enable_laptop_speaker
+            && s.laptop_speaker_role == SpeakerRole::Center
+            && !s.center_device_id.is_empty());
+
+    if has_front_lr && !has_center {
+        return RoutingPresetChoice::FrontOnly;
+    }
+
+    RoutingPresetChoice::Strict51
+}
+
+/// Applies one of the 4 Cinema 5.1/7.1 routing presets onto `AppSettings` cleanly.
+pub fn apply_routing_preset_to_settings(s: &mut AppSettings, choice: RoutingPresetChoice) {
+    match choice {
+        RoutingPresetChoice::Strict51 => {
+            s.matrix = RoutingMatrix::strict_theater_51();
+            s.center_bleed_ext = 0.0;
+            s.rear_ambient_mix = 0.0;
+        }
+        RoutingPresetChoice::MirrorAll => {
+            s.matrix.ext_left = ChannelMix {
+                fl: 1.0,
+                fc: 0.7,
+                lfe: 0.45,
+                sl: 0.7,
+                bl: 0.6,
+                ..Default::default()
+            };
+            s.matrix.ext_right = ChannelMix {
+                fr: 1.0,
+                fc: 0.7,
+                lfe: 0.45,
+                sr: 0.7,
+                br: 0.6,
+                ..Default::default()
+            };
+            s.matrix.lap_left = ChannelMix {
+                fl: 1.0,
+                fc: 0.7,
+                lfe: 0.25,
+                sl: 0.7,
+                bl: 0.6,
+                ..Default::default()
+            };
+            s.matrix.lap_right = ChannelMix {
+                fr: 1.0,
+                fc: 0.7,
+                lfe: 0.25,
+                sr: 0.7,
+                br: 0.6,
+                ..Default::default()
+            };
+        }
+        RoutingPresetChoice::FrontOnly => {
+            let has_rear = s.enable_rear
+                && (!s.rear_device_id.is_empty()
+                    || !s.rear_right_device_id.is_empty()
+                    || s.configured_speakers.iter().any(|p| {
+                        matches!(
+                            p.role,
+                            SpeakerRole::RearLeft
+                                | SpeakerRole::RearRight
+                                | SpeakerRole::SideLeft
+                                | SpeakerRole::SideRight
+                        )
+                    }));
+            let has_sub = s.enable_woofer
+                && (!s.woofer_device_id.is_empty()
+                    || s.configured_speakers
+                        .iter()
+                        .any(|p| p.role == SpeakerRole::Subwoofer));
+            s.matrix.ext_left = ChannelMix {
+                fl: 1.0,
+                fc: 0.7,
+                lfe: if has_sub { 0.0 } else { 0.5 },
+                sl: if has_rear { 0.0 } else { 0.7 },
+                bl: if has_rear { 0.0 } else { 0.6 },
+                ..Default::default()
+            };
+            s.matrix.ext_right = ChannelMix {
+                fr: 1.0,
+                fc: 0.7,
+                lfe: if has_sub { 0.0 } else { 0.5 },
+                sr: if has_rear { 0.0 } else { 0.7 },
+                br: if has_rear { 0.0 } else { 0.6 },
+                ..Default::default()
+            };
+            s.matrix.lap_left = ChannelMix::default();
+            s.matrix.lap_right = ChannelMix::default();
+            s.matrix.rear_left = ChannelMix {
+                sl: 1.0,
+                bl: 1.0,
+                ..Default::default()
+            };
+            s.matrix.rear_right = ChannelMix {
+                sr: 1.0,
+                br: 1.0,
+                ..Default::default()
+            };
+            s.matrix.woofer = ChannelMix {
+                lfe: 1.0,
+                ..Default::default()
+            };
+            s.center_bleed_ext = 0.0;
+        }
+        RoutingPresetChoice::SwapLR => {
+            std::mem::swap(&mut s.matrix.ext_left, &mut s.matrix.ext_right);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -685,6 +903,9 @@ pub struct Test30sAdjustment {
     pub calibrated_offsets_ms: BTreeMap<String, f64>,
     pub latency_mode: Option<String>,
     pub woofer_crossover_hz: Option<f64>,
+    pub routing_preset: Option<RoutingPresetChoice>,
+    pub laptop_makeup_gain: Option<(String, SpeakerRole, f64)>,
+    pub lock_calibrated_values: bool,
     pub reset_manual_trims: bool,
     pub summary: String,
 }
@@ -734,6 +955,8 @@ pub struct EngineTelemetry {
     pub active_rear_id: String,
     pub active_rear_right_id: String,
     pub active_woofer_id: String,
+    pub active_external_audio_dev_id: String,
+    pub active_external_audio_dev_name: String,
 
     pub in_left: f64,
     pub in_right: f64,
@@ -761,6 +984,9 @@ pub struct EngineTelemetry {
     pub auto_sync: AutoSyncStatus,
     pub active_speakers: Vec<ActiveSpeakerStatus>,
     pub adapter_blocked_bt_ids: Vec<String>,
+    pub virtual_bridge_installed: bool,
+    pub virtual_bridge_driver: String,
+    pub virtual_bridge_active: bool,
 }
 
 impl Default for EngineTelemetry {
@@ -807,6 +1033,8 @@ impl Default for EngineTelemetry {
             active_rear_id: String::new(),
             active_rear_right_id: String::new(),
             active_woofer_id: String::new(),
+            active_external_audio_dev_id: String::new(),
+            active_external_audio_dev_name: String::new(),
             in_left: 0.0,
             in_right: 0.0,
             in_center: 0.0,
@@ -831,6 +1059,62 @@ impl Default for EngineTelemetry {
             auto_sync: AutoSyncStatus::default(),
             active_speakers: Vec::new(),
             adapter_blocked_bt_ids: Vec::new(),
+            virtual_bridge_installed: false,
+            virtual_bridge_driver: String::new(),
+            virtual_bridge_active: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pick(id: &str, role: SpeakerRole, bus: OutputBus) -> ConfiguredSpeakerPick {
+        ConfiguredSpeakerPick {
+            device_id: id.to_string(),
+            device_name: id.to_string(),
+            is_bluetooth: false,
+            bt_mac: String::new(),
+            role,
+            output_bus: bus,
+        }
+    }
+
+    #[test]
+    fn test_recommended_routing_preset_matches_user_channels() {
+        // 1. Combine All (Mono) -> MirrorAll
+        let mut s = AppSettings::default();
+        s.layout_profile = LayoutProfile::CombineAllMono;
+        s.configured_speakers = vec![mk_pick("realtek", SpeakerRole::MonoAll, OutputBus::Both)];
+        assert_eq!(recommended_routing_preset_for_setup(&s), RoutingPresetChoice::MirrorAll);
+        apply_routing_preset_to_settings(&mut s, RoutingPresetChoice::MirrorAll);
+        assert_eq!(s.matrix.ext_left.fl, 1.0);
+        assert_eq!(s.matrix.lap_left.fl, 1.0);
+
+        // 2. Stereo 2.0 (Front L + R on Realtek, NO Center) -> FrontOnly
+        let mut s = AppSettings::default();
+        s.layout_profile = LayoutProfile::Stereo20;
+        s.enable_laptop_speaker = true;
+        s.laptop_speaker_role = SpeakerRole::FrontLeft;
+        s.external_device_id = "realtek".to_string();
+        s.center_device_id = "realtek".to_string(); // even if set on same laptop endpoint, role is FrontLeft
+        s.configured_speakers = vec![
+            mk_pick("realtek", SpeakerRole::FrontLeft, OutputBus::Left),
+            mk_pick("realtek", SpeakerRole::FrontRight, OutputBus::Right),
+        ];
+        assert_eq!(recommended_routing_preset_for_setup(&s), RoutingPresetChoice::FrontOnly);
+        apply_routing_preset_to_settings(&mut s, RoutingPresetChoice::FrontOnly);
+        assert_eq!(s.matrix.ext_left.fl, 1.0);
+        assert_eq!(s.matrix.ext_left.fc, 0.7);
+        assert_eq!(s.matrix.lap_left.fc, 0.0);
+        assert_eq!(s.matrix.lap_left.fl, 0.0);
+
+        // 3. Stereo 2.0 + Dedicated Center (3 channels) -> Strict51
+        s.configured_speakers.push(mk_pick("lap", SpeakerRole::Center, OutputBus::Both));
+        assert_eq!(recommended_routing_preset_for_setup(&s), RoutingPresetChoice::Strict51);
+        apply_routing_preset_to_settings(&mut s, RoutingPresetChoice::Strict51);
+        assert_eq!(s.matrix.lap_left.fc, 1.0);
+        assert_eq!(s.matrix.ext_left.fc, 0.0);
     }
 }

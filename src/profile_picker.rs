@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Pos2, Rect,
-    RichText, Rounding, ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Pos2,
+    Rect, RichText, Rounding, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
 };
 
 use crate::app_ui::{
-    paint_ambient_silk_waves, ACCENT_AMBER, ACCENT_CYAN, BG_APP, BG_CARD, BG_CARD_LOW, BG_CONTROL,
-    BG_HOVER, BG_SUBCARD, BG_WELL, BORDER_LINE, ON_PRIMARY, STATUS_SUCCESS, TEXT_DIM, TEXT_MUTED,
-    TEXT_PRIMARY,
+    draw_vector_icon, paint_ambient_silk_waves, VectorIcon, ACCENT_AMBER, ACCENT_CYAN, BG_APP,
+    BG_CARD, BG_CARD_LOW, BG_CONTROL, BG_HOVER, BG_SUBCARD, BG_WELL, BORDER_LINE, ON_PRIMARY,
+    STATUS_SUCCESS, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::audio_router::{estimate_picks_alignment, SetupPreviewTiming};
 use crate::brand_icon::paint_studio_brand_mark;
@@ -30,6 +30,12 @@ pub enum PickerStep {
 pub enum ProfilePickerAction {
     None,
     RefreshDevices,
+    SetDeviceChannels {
+        device_id: String,
+        bt_mac: String,
+        channels: i32,
+    },
+    OpenInstructions,
     OpenDeviceSetup,
     TestDeviceTone(String, SpeakerRole, OutputBus),
     StopTone,
@@ -194,9 +200,11 @@ impl ProfilePickerState {
         let built_cnt = avail.iter().filter(|d| !d.is_bluetooth && d.is_laptop_hint).count();
         let bt_cnt = avail.iter().filter(|d| d.is_bluetooth).count();
 
-        let total_w = ui.available_width().min(1080.0).max(360.0);
+        let total_w = ui.available_width().min(1090.0).max(360.0);
         let side_pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
-        let top_pad = ((ui.available_height() - 590.0) * 0.35).max(4.0);
+        let top_pad = ((ui.available_height() - 620.0) * 0.34).max(6.0);
+
+        let (rec_profile, rec_reason) = recommend_profile_for_devices(avail);
 
         ui.horizontal(|ui| {
             if side_pad > 0.0 {
@@ -211,12 +219,12 @@ impl ProfilePickerState {
                     // Top header bar
                     ui.horizontal(|ui| {
                         let t_now = ui.ctx().input(|i| i.time) as f32;
-                        paint_studio_brand_mark(ui, "picker_logo", Vec2::new(34.0, 34.0), bt_cnt > 0, t_now, reduced_motion);
+                        paint_studio_brand_mark(ui, "picker_logo", Vec2::new(36.0, 36.0), bt_cnt > 0, t_now, reduced_motion);
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("Choose Your Speaker Setup")
-                                    .size(20.0)
+                                    .size(20.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
@@ -227,62 +235,86 @@ impl ProfilePickerState {
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pill_btn(ui, "Bluetooth / Scan", ACCENT_CYAN, false) {
+                            if icon_pill_btn(ui, Some(VectorIcon::Headphones), "Bluetooth / Scan", ACCENT_CYAN, false) {
                                 action = ProfilePickerAction::OpenDeviceSetup;
                             }
-                            if pill_btn(ui, "Refresh", TEXT_MUTED, false) {
+                            if icon_pill_btn(ui, Some(VectorIcon::Refresh), "Refresh", TEXT_MUTED, false) {
                                 action = ProfilePickerAction::RefreshDevices;
+                            }
+                            if icon_pill_btn(ui, Some(VectorIcon::Info), "Instructions", TEXT_MUTED, false) {
+                                action = ProfilePickerAction::OpenInstructions;
                             }
                         });
                     });
 
                     ui.add_space(10.0);
 
-                    // Live connected devices strip
+                    // Live connected devices + channel summary + Recommended setup pill strip
                     Frame::none()
                         .fill(BG_CARD_LOW)
                         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
                         .rounding(Rounding::same(10.0))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                                 let dot_col = if avail.is_empty() { ACCENT_AMBER } else { STATUS_GREEN };
                                 ui.painter().circle_filled(dr.center(), 3.6, dot_col);
-                                ui.label(
-                                    RichText::new(format_channel_summary(avail, wired_cnt, built_cnt, bt_cnt))
-                                        .size(11.6)
-                                        .color(TEXT_PRIMARY),
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format_channel_summary(avail, wired_cnt, built_cnt, bt_cnt))
+                                            .size(11.6)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
                                 );
-                                if hfp_only_bt && bt_cnt == 0 {
-                                    ui.label(
-                                        RichText::new("·  BT headset is in Hands-Free (click Bluetooth / Scan to enable A2DP)")
-                                            .size(11.2)
-                                            .color(ACCENT_AMBER),
-                                    );
-                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    Frame::none()
+                                        .fill(ACCENT_AMBER.linear_multiply(0.14))
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.65)))
+                                        .inner_margin(Margin::symmetric(9.0, 3.0))
+                                        .rounding(Rounding::same(99.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("Recommended: {}", rec_profile.label()))
+                                                    .size(10.8)
+                                                    .strong()
+                                                    .color(ACCENT_AMBER),
+                                            );
+                                        });
+                                });
                             });
+                            if hfp_only_bt && bt_cnt == 0 {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("Tip: Bluetooth headset is currently in Hands-Free mode (click Bluetooth / Scan to enable A2DP Stereo).")
+                                        .size(10.8)
+                                        .color(ACCENT_AMBER),
+                                );
+                            }
                         });
 
                     ui.add_space(12.0);
 
-                    // 2 x 3 Profile Selection Cards with painted mini speaker diagrams
+                    // 2 x 3 Profile Selection Cards with Image 2 diagrams + Recommended star pill
                     let row1 = [
-                        (LayoutProfile::Auto, ACCENT_CYAN, "Instant setup"),
-                        (LayoutProfile::CombineAllMono, STATUS_GREEN, "Skips placement -> Dashboard"),
-                        (LayoutProfile::Stereo20, ACCENT_CYAN, "Visual L / R + optional Center"),
+                        (LayoutProfile::Auto, ACCENT_CYAN, "INSTANT SETUP"),
+                        (LayoutProfile::CombineAllMono, STATUS_GREEN, "SKIPS PLACEMENT -> DASHBOARD"),
+                        (LayoutProfile::Stereo20, ACCENT_CYAN, "VISUAL L / R + OPTIONAL CENTER"),
                     ];
                     let row2 = [
-                        (LayoutProfile::Surround51, ACCENT_AMBER, "5.1 diagram + multi-device"),
-                        (LayoutProfile::Surround71, ACCENT_AMBER, "7.1 diagram + multi-device"),
-                        (LayoutProfile::Custom, ACCENT_CYAN, "Place or stack on any channel"),
+                        (LayoutProfile::Surround51, ACCENT_AMBER, "5.1 DIAGRAM + MULTI-DEVICE"),
+                        (LayoutProfile::Surround71, ACCENT_AMBER, "7.1 DIAGRAM + MULTI-DEVICE"),
+                        (LayoutProfile::Custom, ACCENT_CYAN, "PLACE OR STACK ON ANY CHANNEL"),
                     ];
 
                     for row in [row1, row2] {
                         ui.columns(3, |cols| {
                             for (idx, (prof, accent, badge)) in row.iter().enumerate() {
-                                let is_cur = self.selected_profile == *prof;
-                                if profile_card(&mut cols[idx], *prof, badge, *accent, is_cur) {
+                                let is_saved = settings.device_configured && settings.layout_profile == *prof;
+                                let is_rec = *prof == rec_profile && !avail.is_empty();
+                                let rec_hint = if is_rec { Some(rec_reason.as_str()) } else { None };
+                                if profile_card(&mut cols[idx], *prof, badge, *accent, is_saved, rec_hint) {
                                     self.selected_profile = *prof;
                                     match *prof {
                                         LayoutProfile::Auto => {
@@ -343,33 +375,36 @@ impl ProfilePickerState {
                         ui.add_space(10.0);
                     }
 
-                    // Bottom bar: Ask on startup toggle + Skip button
-                    ui.add_space(4.0);
-                    Frame::none()
-                        .fill(BG_CARD_LOW)
-                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                        .inner_margin(Margin::symmetric(14.0, 9.0))
-                        .rounding(Rounding::same(10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                mini_toggle(ui, "pk_ask_launch", &mut self.ask_on_launch, ACCENT_CYAN);
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("Ask me which speaker profile to use every time I open CenterStage")
-                                        .size(11.8)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if settings.device_configured
-                                        && pill_btn(ui, "Skip to Dashboard", TEXT_MUTED, false)
-                                    {
-                                        action = ProfilePickerAction::SkipToDashboard {
-                                            ask_on_launch: self.ask_on_launch,
-                                        };
-                                    }
-                                });
-                            });
+                    // Bottom bar: Amber Checkbox left + Honey Gold CTA right (Image 2)
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        mini_checkbox(ui, "pk_ask_launch", &mut self.ask_on_launch, ACCENT_AMBER);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Ask me which speaker profile to use every time I open CenterStage")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if settings.device_configured {
+                                let skip_btn = egui::Button::new(
+                                    RichText::new("Skip to Dashboard ->")
+                                        .size(12.4)
+                                        .strong()
+                                        .color(ON_PRIMARY),
+                                )
+                                .fill(ACCENT_AMBER)
+                                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                                .rounding(Rounding::same(9.0))
+                                .min_size(Vec2::new(0.0, 34.0));
+                                if ui.add(skip_btn).clicked() {
+                                    action = ProfilePickerAction::SkipToDashboard {
+                                        ask_on_launch: self.ask_on_launch,
+                                    };
+                                }
+                            }
                         });
+                    });
                 },
             );
         });
@@ -444,11 +479,29 @@ impl ProfilePickerState {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let total_ch: i32 = avail.iter().map(|d| d.channels.max(1)).sum();
                         if pill_btn(ui, "Bluetooth / Scan", ACCENT_CYAN, false) {
                             action = ProfilePickerAction::OpenDeviceSetup;
                         }
                         if pill_btn(ui, "Refresh", TEXT_MUTED, false) {
                             action = ProfilePickerAction::RefreshDevices;
+                        }
+                        if !avail.is_empty() {
+                            Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                                .inner_margin(Margin::symmetric(9.0, 4.0))
+                                .rounding(Rounding::same(99.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} spk · {} ch", avail.len(), total_ch))
+                                            .size(10.8)
+                                            .family(FontFamily::Monospace)
+                                            .color(TEXT_MUTED),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(format_channel_summary(avail, 0, 0, 0));
                         }
                     });
                 });
@@ -678,7 +731,35 @@ impl ProfilePickerState {
                                                             );
                                                             ui.horizontal(|ui| {
                                                                 ui.label(RichText::new(kind_txt).size(10.2).strong().color(kind_col));
-                                                                ui.label(RichText::new(format!("· {ch_txt}")).size(10.2).color(TEXT_DIM));
+                                                                if dev.channels <= 2 {
+                                                                    let next_ch = if dev.channels == 1 { 2 } else { 1 };
+                                                                    let ch_col = if dev.channels == 1 { ACCENT_AMBER } else { ACCENT_CYAN };
+                                                                    let ch_resp = ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                RichText::new(ch_txt)
+                                                                                    .size(10.0)
+                                                                                    .color(ch_col),
+                                                                            )
+                                                                            .fill(Color32::TRANSPARENT)
+                                                                            .stroke(Stroke::new(0.8_f32, BORDER_LINE.linear_multiply(0.85)))
+                                                                            .rounding(Rounding::same(99.0))
+                                                                            .min_size(Vec2::new(0.0, 17.0)),
+                                                                        )
+                                                                        .on_hover_text("Detected physical channel count — click to switch between 1-ch (Mono) and 2-ch (L, R)");
+                                                                    if ch_resp.clicked() {
+                                                                        if next_ch == 1 {
+                                                                            normalize_device_picks_to_mono(&mut self.assignments, &dev.id);
+                                                                        }
+                                                                        action = ProfilePickerAction::SetDeviceChannels {
+                                                                            device_id: dev.id.clone(),
+                                                                            bt_mac: dev.bt_mac.clone(),
+                                                                            channels: next_ch,
+                                                                        };
+                                                                    }
+                                                                } else {
+                                                                    ui.label(RichText::new(format!("· {ch_txt}")).size(10.2).color(TEXT_DIM));
+                                                                }
                                                                 if let Some(tm) = timing {
                                                                     let d_txt = if tm.applied_delay_ms >= 0.5 {
                                                                         format!("· sync +{:.0} ms", tm.applied_delay_ms)
@@ -818,7 +899,7 @@ impl ProfilePickerState {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can_go = !self.assignments.is_empty();
                         ui.add_enabled_ui(can_go, |ui| {
-                            if primary_btn(ui, "Apply & Run 30s Test", ACCENT_CYAN) {
+                            if primary_btn(ui, "Apply & Run Sync Test", ACCENT_CYAN) {
                                 self.testing_device_id.clear();
                                 self.sync_clap_playing = false;
                                 action = ProfilePickerAction::ApplyAndOpenDashboard {
@@ -1052,9 +1133,7 @@ pub fn clean_available_speakers(devices: &[AudioDeviceInfo]) -> Vec<AudioDeviceI
             let n = d.name.to_ascii_lowercase();
             if n.contains("hands-free")
                 || n.contains("headset (")
-                || n.contains("steam streaming")
-                || n.contains("oculus")
-                || n.contains("virtual")
+                || crate::core_audio::is_virtual_audio_name(&n)
             {
                 return false;
             }
@@ -1310,6 +1389,24 @@ pub fn toggle_device_bus_in_role(
     toggle_device_bus_in_role_strict(picks, dev, role, bus, true);
 }
 
+/// Collapses any L/R split bus assignments on a mono device to `OutputBus::Both`, deduplicating
+/// per role so switching from 2-ch to 1-ch stays clean.
+pub fn normalize_device_picks_to_mono(picks: &mut Vec<ConfiguredSpeakerPick>, dev_id: &str) {
+    let mut seen_roles: Vec<SpeakerRole> = Vec::new();
+    picks.retain_mut(|p| {
+        if !p.device_id.eq_ignore_ascii_case(dev_id) {
+            return true;
+        }
+        p.output_bus = OutputBus::Both;
+        if seen_roles.contains(&p.role) {
+            false
+        } else {
+            seen_roles.push(p.role);
+            true
+        }
+    });
+}
+
 fn format_channel_summary(
     avail: &[AudioDeviceInfo],
     wired_cnt: usize,
@@ -1398,132 +1495,398 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Computes the recommended speaker layout profile based on connected speaker count
+/// and total available Windows audio channels (plus dedicated hardware hints).
+pub fn recommend_profile_for_devices(avail: &[AudioDeviceInfo]) -> (LayoutProfile, String) {
+    if avail.is_empty() {
+        return (LayoutProfile::Auto, "Connect speakers to get a recommendation".to_string());
+    }
+    let dev_cnt = avail.len();
+    let total_ch: usize = avail.iter().map(|d| d.channels.max(1) as usize).sum();
+    let max_dev_ch = avail.iter().map(|d| d.channels).max().unwrap_or(0);
+
+    if max_dev_ch >= 8 || dev_cnt >= 6 {
+        (
+            LayoutProfile::Surround71,
+            format!("Recommended · Fits {dev_cnt} speakers ({total_ch} ch)"),
+        )
+    } else if max_dev_ch >= 6 || dev_cnt >= 3 {
+        (
+            LayoutProfile::Surround51,
+            format!("Recommended · Fits {dev_cnt} speakers ({total_ch} ch)"),
+        )
+    } else if dev_cnt == 2 {
+        (
+            LayoutProfile::Auto,
+            format!("Recommended · Ideal for 2 speakers ({total_ch} ch)"),
+        )
+    } else if total_ch >= 2 {
+        (
+            LayoutProfile::Stereo20,
+            format!("Recommended · Matches your {total_ch}-ch Stereo output"),
+        )
+    } else {
+        (
+            LayoutProfile::CombineAllMono,
+            "Recommended · Best for 1-ch Mono speaker".to_string(),
+        )
+    }
+}
+
 fn profile_card(
     ui: &mut Ui,
     prof: LayoutProfile,
     badge: &str,
     accent: Color32,
-    selected: bool,
+    is_saved: bool,
+    recommended_hint: Option<&str>,
 ) -> bool {
-    let card_h = 196.0_f32;
+    let card_h = 204.0_f32;
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, card_h), Sense::click());
     let hovered = resp.hovered();
+    let is_rec = recommended_hint.is_some();
     let p = ui.painter();
 
-    let bg = if selected {
-        Color32::from_rgb(42, 33, 24)
+    let bg = if is_rec {
+        Color32::from_rgb(36, 28, 19)
     } else if hovered {
         BG_SUBCARD
     } else {
         BG_CARD
     };
-    let border = if selected {
-        accent
+    let border = if is_rec {
+        ACCENT_AMBER
     } else if hovered {
-        accent.linear_multiply(0.75)
+        accent.linear_multiply(0.78)
     } else {
         BORDER_LINE
     };
-    p.rect_filled(rect, Rounding::same(14.0), bg);
-    p.rect_stroke(rect, Rounding::same(14.0), Stroke::new(if selected { 1.7_f32 } else { 1.0_f32 }, border));
+    p.rect_filled(rect, Rounding::same(13.0), bg);
+    p.rect_stroke(
+        rect,
+        Rounding::same(13.0),
+        Stroke::new(if is_rec { 1.7_f32 } else if hovered { 1.2_f32 } else { 1.0_f32 }, border),
+    );
 
-    // Mini painted speaker diagram at top of card
+    // Mini painted speaker diagram panel at top of card
     let diag = Rect::from_min_size(
-        Pos2::new(rect.left() + 14.0, rect.top() + 12.0),
-        Vec2::new(w - 28.0, 66.0),
+        Pos2::new(rect.left() + 12.0, rect.top() + 11.0),
+        Vec2::new(w - 24.0, 76.0),
     );
-    p.rect_filled(diag, Rounding::same(8.0), BG_WELL);
-    draw_mini_diagram(p, diag, prof, accent);
+    p.rect_filled(
+        diag,
+        Rounding::same(8.0),
+        if is_rec { Color32::from_rgb(23, 18, 13) } else { BG_WELL },
+    );
+    p.rect_stroke(
+        diag,
+        Rounding::same(8.0),
+        Stroke::new(
+            1.0_f32,
+            if is_rec {
+                ACCENT_AMBER.linear_multiply(0.42)
+            } else {
+                BORDER_LINE.linear_multiply(0.75)
+            },
+        ),
+    );
+    draw_mini_diagram(&p.with_clip_rect(diag.shrink(1.0)), diag, prof, accent, is_rec);
 
-    // Title
+    // Top-right badge: ONLY Recommended highlights in gold; previously saved profile shows a quiet muted tag
+    if is_rec {
+        let pill_w = 98.0_f32;
+        let pill_r = Rect::from_min_size(
+            Pos2::new(diag.right() - pill_w - 6.0, diag.top() + 5.0),
+            Vec2::new(pill_w, 17.0),
+        );
+        p.rect_filled(pill_r, Rounding::same(99.0), ACCENT_AMBER);
+        draw_mini_star(p, Pos2::new(pill_r.left() + 10.0, pill_r.center().y), 4.1, ON_PRIMARY);
+        p.text(
+            Pos2::new(pill_r.left() + 17.0, pill_r.center().y),
+            Align2::LEFT_CENTER,
+            "RECOMMENDED",
+            FontId::proportional(9.0),
+            ON_PRIMARY,
+        );
+    } else if is_saved {
+        let pill_w = 56.0_f32;
+        let pill_r = Rect::from_min_size(
+            Pos2::new(diag.right() - pill_w - 6.0, diag.top() + 5.0),
+            Vec2::new(pill_w, 16.0),
+        );
+        p.rect_filled(pill_r, Rounding::same(99.0), BG_CONTROL);
+        p.rect_stroke(pill_r, Rounding::same(99.0), Stroke::new(1.0_f32, BORDER_LINE));
+        p.text(
+            pill_r.center(),
+            Align2::CENTER_CENTER,
+            "SAVED",
+            FontId::proportional(8.6),
+            TEXT_MUTED,
+        );
+    }
+
+    // Uppercase badge subtitle (with reason hint when recommended)
+    let top_lbl = if let Some(hint) = recommended_hint {
+        hint.to_ascii_uppercase()
+    } else {
+        badge.to_string()
+    };
     p.text(
-        Pos2::new(rect.left() + 14.0, diag.bottom() + 18.0),
-        egui::Align2::LEFT_CENTER,
-        prof.label(),
-        FontId::proportional(14.5),
-        TEXT_PRIMARY,
+        Pos2::new(rect.left() + 14.0, diag.bottom() + 17.0),
+        Align2::LEFT_CENTER,
+        top_lbl,
+        FontId::proportional(9.8),
+        if is_rec { ACCENT_AMBER } else { TEXT_MUTED },
     );
 
-    // Badge
+    // Title (clean across all cards without competing pre-selected checkmarks)
     p.text(
         Pos2::new(rect.left() + 14.0, diag.bottom() + 36.0),
-        egui::Align2::LEFT_CENTER,
-        badge,
-        FontId::proportional(10.8),
-        accent,
+        Align2::LEFT_CENTER,
+        prof.label(),
+        FontId::proportional(14.8),
+        TEXT_PRIMARY,
     );
 
     // Wrapped description
     let desc_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 14.0, diag.bottom() + 48.0),
+        Pos2::new(rect.left() + 14.0, diag.bottom() + 50.0),
         Pos2::new(rect.right() - 14.0, rect.bottom() - 10.0),
     );
     let galley = p.layout(
         prof.description().to_string(),
-        FontId::proportional(10.8),
+        FontId::proportional(11.0),
         TEXT_MUTED,
         desc_rect.width(),
     );
     p.galley(desc_rect.left_top(), galley, TEXT_MUTED);
 
+    let r = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(hint) = recommended_hint {
+        r.clone().on_hover_text(hint);
+    }
+    r.clicked()
+}
+
+fn draw_mini_star(p: &egui::Painter, c: Pos2, outer_r: f32, col: Color32) {
+    let inner_r = outer_r * 0.44;
+    let pts: Vec<Pos2> = (0..10)
+        .map(|i| {
+            let rad = if i % 2 == 0 { outer_r } else { inner_r };
+            let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+            Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad)
+        })
+        .collect();
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+fn draw_mini_speaker_box(p: &egui::Painter, pt: Pos2, w: f32, h: f32, fill: Color32, inner: Color32) {
+    let r = Rect::from_center_size(pt, Vec2::new(w, h));
+    p.rect_filled(r, Rounding::same(2.8), fill);
+    p.circle_filled(Pos2::new(pt.x, pt.y - h * 0.22), (w * 0.16).max(1.4), inner);
+    p.circle_stroke(Pos2::new(pt.x, pt.y + h * 0.20), (w * 0.26).max(2.2), Stroke::new(1.3_f32, inner));
+}
+
+fn draw_mini_chip(p: &egui::Painter, pt: Pos2, text: &str, col: Color32) {
+    let w = if text.len() > 4 { 42.0 } else { 22.0 };
+    let r = Rect::from_center_size(pt, Vec2::new(w, 13.0));
+    p.rect_filled(r, Rounding::same(3.5), col);
+    p.text(pt, Align2::CENTER_CENTER, text, FontId::proportional(8.8), ON_PRIMARY);
+}
+
+fn draw_listener_bust(p: &egui::Painter, c: Pos2, col: Color32) {
+    p.circle_filled(Pos2::new(c.x, c.y - 4.0), 4.0, col);
+    let pts = vec![
+        Pos2::new(c.x - 6.5, c.y + 6.5),
+        Pos2::new(c.x - 4.5, c.y + 1.5),
+        Pos2::new(c.x + 4.5, c.y + 1.5),
+        Pos2::new(c.x + 6.5, c.y + 6.5),
+    ];
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+fn draw_mini_diagram(p: &egui::Painter, r: Rect, prof: LayoutProfile, accent: Color32, selected: bool) {
+    let c = r.center();
+    let cream = TEXT_PRIMARY;
+    let gold = ACCENT_CYAN;
+    let soft = TEXT_DIM;
+    let ring_col = if selected {
+        ACCENT_AMBER.linear_multiply(0.28)
+    } else {
+        Color32::from_rgba_unmultiplied(169, 158, 146, 36)
+    };
+    let pt = |nx: f32, ny: f32| Pos2::new(r.left() + r.width() * nx, r.top() + r.height() * ny);
+
+    match prof {
+        LayoutProfile::Auto => {
+            p.circle_stroke(c, 13.0, Stroke::new(1.0_f32, ring_col));
+            p.circle_stroke(c, 25.0, Stroke::new(1.0_f32, ring_col));
+            p.line_segment([c, Pos2::new(c.x + 17.0, c.y - 18.0)], Stroke::new(1.8_f32, ACCENT_AMBER));
+            p.circle_filled(c, 3.5, gold);
+            draw_mini_speaker_box(p, pt(0.25, 0.44), 12.0, 20.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.75, 0.44), 12.0, 20.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.56, 0.68), 11.0, 17.0, gold, BG_WELL);
+        }
+        LayoutProfile::CombineAllMono => {
+            let link = Stroke::new(1.2_f32, gold.linear_multiply(0.65));
+            for (nx, ny) in [(0.18, 0.56), (0.31, 0.28), (0.32, 0.74), (0.68, 0.28), (0.82, 0.52), (0.68, 0.74)] {
+                p.line_segment([c, pt(nx, ny)], link);
+            }
+            p.circle_filled(c, 17.0, Color32::from_rgb(36, 28, 19));
+            p.circle_stroke(c, 17.0, Stroke::new(1.3_f32, ACCENT_AMBER));
+            for (dx, h) in [(-8.0_f32, 7.0), (-4.0, 13.0), (0.0, 17.0), (4.0, 13.0), (8.0, 7.0)] {
+                p.line_segment(
+                    [Pos2::new(c.x + dx, c.y - 2.0 - h * 0.45), Pos2::new(c.x + dx, c.y - 2.0 + h * 0.45)],
+                    Stroke::new(2.0_f32, cream),
+                );
+            }
+            p.text(Pos2::new(c.x, c.y + 11.0), Align2::CENTER_CENTER, "MONO", FontId::proportional(7.5), gold);
+            draw_mini_speaker_box(p, pt(0.18, 0.56), 10.0, 16.0, gold, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.68, 0.26), 10.0, 16.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.83, 0.52), 11.0, 15.0, soft, BG_WELL);
+            p.rect_filled(Rect::from_center_size(pt(0.32, 0.25), Vec2::new(20.0, 12.0)), Rounding::same(2.0), cream);
+            p.circle_filled(pt(0.32, 0.74), 5.0, gold);
+            p.rect_filled(Rect::from_center_size(pt(0.68, 0.74), Vec2::new(18.0, 9.0)), Rounding::same(2.5), cream);
+        }
+        LayoutProfile::Stereo20 => {
+            let lx = r.left() + r.width() * 0.24;
+            let rx = r.left() + r.width() * 0.72;
+            let sy = r.top() + r.height() * 0.50;
+            // Subtle dispersion arcs from L and R speakers inward toward listener
+            for &(sx, dir, rad) in &[(lx + 7.0, 1.0_f32, 11.0_f32), (lx + 7.0, 1.0, 17.0), (rx - 7.0, -1.0, 11.0), (rx - 7.0, -1.0, 17.0)] {
+                let pts: Vec<Pos2> = (-4..=4)
+                    .map(|k| {
+                        let a = (k as f32 / 4.0) * 0.65;
+                        Pos2::new(sx + dir * (a.cos() * rad), sy + a.sin() * rad)
+                    })
+                    .collect();
+                p.add(Shape::line(pts, Stroke::new(1.1_f32, gold.linear_multiply(0.45))));
+            }
+            draw_mini_speaker_box(p, Pos2::new(lx, sy), 14.0, 22.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, Pos2::new(rx, sy), 14.0, 22.0, cream, BG_WELL);
+            p.text(Pos2::new(lx, r.top() + r.height() * 0.80), Align2::CENTER_CENTER, "L", FontId::proportional(9.8), gold);
+            p.text(Pos2::new(rx, r.top() + r.height() * 0.80), Align2::CENTER_CENTER, "R", FontId::proportional(9.8), gold);
+            draw_listener_bust(p, pt(0.48, 0.70), cream);
+            p.text(pt(0.48, 0.36), Align2::CENTER_CENTER, "+ Center", FontId::proportional(9.0), TEXT_MUTED);
+        }
+        LayoutProfile::Surround51 => {
+            p.circle_stroke(c, 19.0, Stroke::new(1.0_f32, ring_col));
+            draw_listener_bust(p, pt(0.50, 0.49), cream);
+            draw_mini_chip(p, pt(0.28, 0.23), "FL", gold);
+            draw_mini_chip(p, pt(0.50, 0.16), "FC", cream);
+            draw_mini_chip(p, pt(0.72, 0.23), "FR", gold);
+            draw_mini_chip(p, pt(0.28, 0.75), "RL", gold);
+            draw_mini_chip(p, pt(0.72, 0.75), "RR", gold);
+            draw_mini_chip(p, pt(0.50, 0.83), "Sub/LFE", cream);
+        }
+        LayoutProfile::Surround71 => {
+            p.circle_stroke(c, 20.0, Stroke::new(1.0_f32, ring_col));
+            draw_listener_bust(p, pt(0.50, 0.49), cream);
+            draw_mini_chip(p, pt(0.29, 0.21), "FL", gold);
+            draw_mini_chip(p, pt(0.50, 0.15), "FC", cream);
+            draw_mini_chip(p, pt(0.71, 0.21), "FR", gold);
+            draw_mini_chip(p, pt(0.16, 0.50), "SL", cream);
+            draw_mini_chip(p, pt(0.84, 0.50), "SR", cream);
+            draw_mini_chip(p, pt(0.29, 0.79), "BL", gold);
+            draw_mini_chip(p, pt(0.71, 0.79), "BR", gold);
+            draw_mini_chip(p, pt(0.50, 0.84), "Sub/LFE", cream);
+        }
+        LayoutProfile::Custom => {
+            for gx in [0.25, 0.50, 0.75] {
+                p.line_segment([pt(gx, 0.12), pt(gx, 0.88)], Stroke::new(0.8_f32, ring_col));
+            }
+            for gy in [0.30, 0.56, 0.82] {
+                p.line_segment([pt(0.08, gy), pt(0.92, gy)], Stroke::new(0.8_f32, ring_col));
+            }
+            p.text(pt(0.15, 0.30), Align2::CENTER_CENTER, "CH 1", FontId::proportional(9.2), gold);
+            p.text(pt(0.15, 0.70), Align2::CENTER_CENTER, "CH 2", FontId::proportional(9.2), gold);
+            draw_mini_speaker_box(p, pt(0.27, 0.30), 11.0, 17.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.27, 0.70), 11.0, 17.0, cream, BG_WELL);
+            p.rect_stroke(Rect::from_center_size(pt(0.37, 0.30), Vec2::splat(11.0)), Rounding::same(2.0), Stroke::new(1.0_f32, accent));
+            p.text(pt(0.37, 0.30), Align2::CENTER_CENTER, "+", FontId::proportional(9.5), gold);
+
+            // Clean gold routing arrow pointing neatly to right-column slots (zero overlap)
+            let a_y = r.top() + r.height() * 0.70;
+            let a_x0 = r.left() + r.width() * 0.57;
+            let a_x1 = r.left() + r.width() * 0.67;
+            p.line_segment([Pos2::new(a_x0, a_y), Pos2::new(a_x1, a_y)], Stroke::new(1.4_f32, ACCENT_AMBER));
+            p.line_segment([Pos2::new(a_x1 - 3.0, a_y - 3.0), Pos2::new(a_x1, a_y)], Stroke::new(1.4_f32, ACCENT_AMBER));
+            p.line_segment([Pos2::new(a_x1 - 3.0, a_y + 3.0), Pos2::new(a_x1, a_y)], Stroke::new(1.4_f32, ACCENT_AMBER));
+
+            draw_mini_speaker_box(p, pt(0.76, 0.30), 11.0, 17.0, cream, BG_WELL);
+            draw_mini_speaker_box(p, pt(0.76, 0.70), 11.0, 17.0, cream, BG_WELL);
+        }
+    }
+}
+
+fn icon_pill_btn(
+    ui: &mut Ui,
+    icon: Option<VectorIcon>,
+    label: &str,
+    accent: Color32,
+    active: bool,
+) -> bool {
+    let fg = if active { ON_PRIMARY } else { TEXT_PRIMARY };
+    let bg = if active { accent } else { BG_CTRL };
+    let border = if active { accent } else { BORDER_LINE };
+    let resp = Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .inner_margin(Margin::symmetric(11.0, 5.0))
+        .rounding(Rounding::same(8.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if let Some(ic) = icon {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.5), Sense::hover());
+                    draw_vector_icon(ui.painter(), ic, ir, if active { ON_PRIMARY } else { accent });
+                }
+                ui.label(RichText::new(label).size(11.3).strong().color(fg));
+            })
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !active && resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, accent.linear_multiply(0.85)),
+        );
+    }
     resp.clicked()
 }
 
-fn draw_mini_diagram(p: &egui::Painter, r: Rect, prof: LayoutProfile, accent: Color32) {
-    let c = r.center();
-    let dot = |nx: f32, ny: f32, col: Color32, rad: f32| {
-        let pt = Pos2::new(r.left() + r.width() * nx, r.top() + r.height() * ny);
-        p.circle_filled(pt, rad, col);
-        p.circle_stroke(pt, rad + 2.0, Stroke::new(1.0_f32, col.linear_multiply(0.32)));
-    };
-    p.circle_stroke(c, r.height() * 0.34, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(169, 158, 146, 36)));
-    match prof {
-        LayoutProfile::Auto => {
-            dot(0.30, 0.42, ACCENT_CYAN, 4.5);
-            dot(0.50, 0.25, ACCENT_AMBER, 4.5);
-            dot(0.70, 0.42, ACCENT_CYAN, 4.5);
-            dot(0.50, 0.72, STATUS_GREEN, 4.0);
-        }
-        LayoutProfile::CombineAllMono => {
-            for nx in [0.28, 0.50, 0.72] {
-                dot(nx, 0.50, STATUS_GREEN, 5.2);
-            }
-            p.line_segment(
-                [Pos2::new(r.left() + r.width() * 0.28, c.y), Pos2::new(r.left() + r.width() * 0.72, c.y)],
-                Stroke::new(1.4_f32, STATUS_GREEN.linear_multiply(0.45)),
-            );
-        }
-        LayoutProfile::Stereo20 => {
-            dot(0.26, 0.50, ACCENT_CYAN, 6.0);
-            dot(0.74, 0.50, ACCENT_CYAN, 6.0);
-            p.circle_filled(c, 4.0, TEXT_DIM);
-        }
-        LayoutProfile::Surround51 => {
-            dot(0.26, 0.24, ACCENT_CYAN, 4.2);
-            dot(0.50, 0.20, ACCENT_AMBER, 4.2);
-            dot(0.74, 0.24, ACCENT_CYAN, 4.2);
-            dot(0.50, 0.46, accent, 4.8);
-            dot(0.26, 0.78, ACCENT_CYAN, 4.2);
-            dot(0.74, 0.78, ACCENT_CYAN, 4.2);
-        }
-        LayoutProfile::Surround71 => {
-            dot(0.28, 0.20, ACCENT_CYAN, 3.8);
-            dot(0.50, 0.16, ACCENT_AMBER, 3.8);
-            dot(0.72, 0.20, ACCENT_CYAN, 3.8);
-            dot(0.18, 0.50, ACCENT_CYAN, 3.8);
-            dot(0.82, 0.50, ACCENT_CYAN, 3.8);
-            dot(0.32, 0.80, ACCENT_CYAN, 3.8);
-            dot(0.68, 0.80, ACCENT_CYAN, 3.8);
-            dot(0.50, 0.44, accent, 4.3);
-        }
-        LayoutProfile::Custom => {
-            for nx in [0.24, 0.42, 0.58, 0.76] {
-                dot(nx, 0.34, ACCENT_CYAN, 3.6);
-                dot(nx, 0.66, ACCENT_AMBER, 3.6);
-            }
-        }
+fn draw_crisp_checkmark(p: &egui::Painter, rect: Rect, col: Color32) {
+    let x0 = rect.left() + rect.width() * 0.22;
+    let y0 = rect.top() + rect.height() * 0.54;
+    let x1 = rect.left() + rect.width() * 0.43;
+    let y1 = rect.top() + rect.height() * 0.75;
+    let x2 = rect.left() + rect.width() * 0.78;
+    let y2 = rect.top() + rect.height() * 0.26;
+    p.add(Shape::line(
+        vec![Pos2::new(x0, y0), Pos2::new(x1, y1), Pos2::new(x2, y2)],
+        Stroke::new(1.8_f32, col),
+    ));
+}
+
+fn mini_checkbox(ui: &mut Ui, id_salt: &str, val: &mut bool, accent: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let mut changed = false;
+    if resp.clicked() {
+        *val = !*val;
+        changed = true;
     }
+    let _ = ui.ctx().animate_bool_with_time(Id::new(id_salt), *val, 0.12);
+    let fill = if *val { accent } else { BG_CTRL };
+    let border = if *val { accent } else { BORDER_HOVER };
+    ui.painter().rect_filled(rect, Rounding::same(4.0), fill);
+    ui.painter().rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, border));
+    if *val {
+        draw_crisp_checkmark(ui.painter(), rect, ON_PRIMARY);
+    }
+    changed
 }
 
 fn pill_btn(ui: &mut Ui, label: &str, accent: Color32, active: bool) -> bool {
@@ -1685,5 +2048,77 @@ mod tests {
         assert!(picks71.iter().any(|p| p.device_id == "sub" && p.role == SpeakerRole::Subwoofer));
         assert!(picks71.iter().any(|p| p.role == SpeakerRole::SideLeft));
         assert!(picks71.iter().any(|p| p.role == SpeakerRole::SideRight));
+    }
+
+    #[test]
+    fn test_clean_available_speakers_hides_virtual_cables() {
+        let devs = vec![
+            mk_dev("w", "Headphones (HP)", false, false, ""),
+            mk_dev("l", "Speakers (Realtek(R) Audio)", false, true, ""),
+            mk_dev("v1", "CABLE Input (VB-Audio Virtual Cable)", false, false, ""),
+            mk_dev("v2", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", false, false, ""),
+            mk_dev("v3", "Oculus Virtual Audio Device", false, false, ""),
+            mk_dev("b1", "Headphones (X1)", true, false, "A2DP Stereo"),
+        ];
+        let clean = clean_available_speakers(&devs);
+        let ids: Vec<&str> = clean.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["w", "l", "b1"]);
+    }
+
+    #[test]
+    fn test_recommend_profile_for_devices_scales_by_channels_and_speakers() {
+        let dev = |id: &str, ch: i32| AudioDeviceInfo {
+            channels: ch,
+            ..mk_dev(id, id, false, false, "")
+        };
+        assert_eq!(recommend_profile_for_devices(&[]).0, LayoutProfile::Auto);
+        assert_eq!(recommend_profile_for_devices(&[dev("mono", 1)]).0, LayoutProfile::CombineAllMono);
+        assert_eq!(recommend_profile_for_devices(&[dev("lap", 2)]).0, LayoutProfile::Stereo20);
+        assert_eq!(recommend_profile_for_devices(&[dev("hp", 2), dev("lap", 2)]).0, LayoutProfile::Auto);
+        assert_eq!(recommend_profile_for_devices(&[dev("d1", 2), dev("d2", 2), dev("d3", 2)]).0, LayoutProfile::Surround51);
+        assert_eq!(recommend_profile_for_devices(&[dev("avr51", 6)]).0, LayoutProfile::Surround51);
+        assert_eq!(
+            recommend_profile_for_devices(&[dev("1", 2), dev("2", 2), dev("3", 2), dev("4", 2), dev("5", 2), dev("6", 2)]).0,
+            LayoutProfile::Surround71
+        );
+        assert_eq!(recommend_profile_for_devices(&[dev("avr71", 8)]).0, LayoutProfile::Surround71);
+    }
+
+    #[test]
+    fn test_mono_bt_plus_stereo_laptop_channel_summary_is_3_channels() {
+        let lap = AudioDeviceInfo {
+            channels: 2,
+            ..mk_dev("lap1", "Speakers (Realtek(R) Audio)", false, true, "")
+        };
+        let x1 = AudioDeviceInfo {
+            channels: 1,
+            ..mk_dev("x1", "Headphones (X1)", true, false, "A2DP Stereo")
+        };
+        let summary = format_channel_summary(&[lap.clone(), x1.clone()], 0, 1, 1);
+        assert!(summary.contains("2 devices · 3 audio channels"), "Got: {summary}");
+        assert!(summary.contains("Realtek(R) Audio 2-ch"), "Got: {summary}");
+        assert!(summary.contains("X1 1-ch"), "Got: {summary}");
+
+        let mut picks = vec![
+            ConfiguredSpeakerPick {
+                device_id: "x1".to_string(),
+                device_name: "Headphones (X1)".to_string(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::FrontRight,
+                output_bus: OutputBus::Right,
+            },
+            ConfiguredSpeakerPick {
+                device_id: "lap1".to_string(),
+                device_name: "Speakers (Realtek(R) Audio)".to_string(),
+                is_bluetooth: false,
+                bt_mac: String::new(),
+                role: SpeakerRole::FrontLeft,
+                output_bus: OutputBus::Left,
+            },
+        ];
+        normalize_device_picks_to_mono(&mut picks, "x1");
+        assert_eq!(picks[0].output_bus, OutputBus::Both);
+        assert_eq!(picks[1].output_bus, OutputBus::Left);
     }
 }

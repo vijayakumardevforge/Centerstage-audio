@@ -4266,11 +4266,7 @@ fn scan_windows_bt_radios_with_endpoints(
 }
 
 fn is_virtual_audio_name(lower: &str) -> bool {
-    lower.contains("steam streaming")
-        || lower.contains("oculus")
-        || lower.contains("virtual")
-        || lower.contains("vb-audio")
-        || lower.contains("voicemeeter")
+    crate::core_audio::is_virtual_audio_name(lower)
 }
 
 fn names_match(a: &str, b: &str) -> bool {

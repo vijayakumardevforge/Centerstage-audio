@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+const EMBEDDED_CENTERSTAGE_ICO: &[u8] = include_bytes!("../assets/centerstage.ico");
 
 use eframe::egui::{self, Color32, Id, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2};
 #[cfg(target_os = "windows")]
@@ -33,8 +36,160 @@ const OUTER_HEIGHT_NORM: f32 = 0.195;
 const INNER_HEIGHT_NORM: f32 = 0.425;
 const CENTER_HEIGHT_NORM: f32 = 0.650;
 
-/// Paints the unified CenterStage Audio logo mark (warm obsidian rounded tile + brushed gold rim
-/// + symmetrical 5-bar champagne/gold equalizer waveform) with subtle soft hover/active glow.
+/// Loads the local `assets/centerstage.ico` file if present on disk,
+/// falling back cleanly to the embedded compile-time copy of `assets/centerstage.ico`.
+fn local_centerstage_ico_bytes() -> Cow<'static, [u8]> {
+    if let Ok(bytes) = fs::read("assets/centerstage.ico") {
+        if bytes.len() >= 22 {
+            return Cow::Owned(bytes);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("assets").join("centerstage.ico");
+            if let Ok(bytes) = fs::read(candidate) {
+                if bytes.len() >= 22 {
+                    return Cow::Owned(bytes);
+                }
+            }
+        }
+    }
+    Cow::Borrowed(EMBEDDED_CENTERSTAGE_ICO)
+}
+
+/// Decodes the best-matching 32bpp uncompressed BMP DIB frame from an `.ico` payload into
+/// top-down RGBA bytes (`(width, height, rgba)`).
+pub fn decode_ico_best_rgba(ico_bytes: &[u8], target_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if ico_bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]);
+    let img_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+    if reserved != 0 || img_type != 1 || count == 0 || 6 + count * 16 > ico_bytes.len() {
+        return None;
+    }
+
+    struct Candidate {
+        w: u32,
+        h: u32,
+        bottom_up: bool,
+        pix_off: usize,
+        xor_len: usize,
+    }
+
+    let mut best: Option<Candidate> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let _entry_w = if ico_bytes[off] == 0 { 256u32 } else { ico_bytes[off] as u32 };
+        let entry_h = if ico_bytes[off + 1] == 0 { 256u32 } else { ico_bytes[off + 1] as u32 };
+        let data_size = u32::from_le_bytes([
+            ico_bytes[off + 8],
+            ico_bytes[off + 9],
+            ico_bytes[off + 10],
+            ico_bytes[off + 11],
+        ]) as usize;
+        let data_off = u32::from_le_bytes([
+            ico_bytes[off + 12],
+            ico_bytes[off + 13],
+            ico_bytes[off + 14],
+            ico_bytes[off + 15],
+        ]) as usize;
+        let Some(data_end) = data_off.checked_add(data_size) else {
+            continue;
+        };
+        if data_end > ico_bytes.len() || data_size < 40 {
+            continue;
+        }
+        // Skip PNG-encoded frames (no external PNG decoder); pick 32bpp BI_RGB BMP DIBs cleanly.
+        if &ico_bytes[data_off..data_off + 4] == b"\x89PNG" {
+            continue;
+        }
+        let dib = &ico_bytes[data_off..data_end];
+        let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+        if bi_size < 40 || bi_size > dib.len() {
+            continue;
+        }
+        let bi_w = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+        let bi_h_raw = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+        let bi_bpp = u16::from_le_bytes([dib[14], dib[15]]);
+        let bi_comp = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        if bi_w <= 0 || bi_h_raw == 0 || bi_bpp != 32 || bi_comp != 0 {
+            continue;
+        }
+        let w = bi_w as u32;
+        let h = entry_h.max(1);
+        let xor_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let Some(pix_off) = data_off.checked_add(bi_size) else {
+            continue;
+        };
+        if pix_off.saturating_add(xor_len) > data_end {
+            continue;
+        }
+        let cand = Candidate {
+            w,
+            h,
+            bottom_up: bi_h_raw > 0,
+            pix_off,
+            xor_len,
+        };
+        let take = match &best {
+            None => true,
+            Some(cur) => {
+                let cand_ge = cand.w >= target_size;
+                let cur_ge = cur.w >= target_size;
+                match (cand_ge, cur_ge) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => cand.w < cur.w,
+                    (false, false) => cand.w > cur.w,
+                }
+            }
+        };
+        if take {
+            best = Some(cand);
+        }
+    }
+
+    let c = best?;
+    let src = &ico_bytes[c.pix_off..c.pix_off + c.xor_len];
+    let w_usize = c.w as usize;
+    let h_usize = c.h as usize;
+    let mut rgba = vec![0u8; c.xor_len];
+    for y in 0..h_usize {
+        let src_y = if c.bottom_up { h_usize - 1 - y } else { y };
+        for x in 0..w_usize {
+            let s_idx = (src_y * w_usize + x) * 4;
+            let d_idx = (y * w_usize + x) * 4;
+            rgba[d_idx] = src[s_idx + 2];
+            rgba[d_idx + 1] = src[s_idx + 1];
+            rgba[d_idx + 2] = src[s_idx];
+            rgba[d_idx + 3] = src[s_idx + 3];
+        }
+    }
+    Some((c.w, c.h, rgba))
+}
+
+fn cached_local_ico_texture(ctx: &egui::Context, target_size: u32) -> Option<egui::TextureHandle> {
+    let cache_id = Id::new(("centerstage_local_ico_tex", target_size));
+    if let Some(tex) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
+        return Some(tex);
+    }
+    let ico_bytes = local_centerstage_ico_bytes();
+    let (w, h, rgba) = decode_ico_best_rgba(&ico_bytes, target_size)
+        .or_else(|| decode_ico_best_rgba(EMBEDDED_CENTERSTAGE_ICO, target_size))?;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let tex = ctx.load_texture(
+        format!("centerstage_local_ico_{}x{}", w, h),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(cache_id, tex.clone()));
+    Some(tex)
+}
+
+/// Paints the unified CenterStage Audio logo mark directly from local `assets/centerstage.ico`
+/// (matching `assets/centerstage.svg` & OS title bar icon), with optional soft active/hover rim glow.
 pub fn paint_brand_logo(
     ui: &mut Ui,
     id_salt: &str,
@@ -43,7 +198,7 @@ pub fn paint_brand_logo(
     time_s: f32,
     reduced_motion: bool,
 ) {
-    let side = size.x.min(size.y).max(12.0);
+    let side = size.x.min(size.y).max(16.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     let hovered = resp.hovered();
     let glow_mix = ui.ctx().animate_bool_with_time(
@@ -71,6 +226,32 @@ pub fn paint_brand_logo(
         );
     }
 
+    let tex_bucket = if side > 48.0 { 128 } else { 64 };
+    if let Some(tex) = cached_local_ico_texture(ui.ctx(), tex_bucket) {
+        p.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    // Fallback vector tile matching assets/centerstage.svg cleanly
+    paint_vector_brand_tile(p, tile_rect, tile_r, side, glow_mix, active, time_s, reduced_motion);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_vector_brand_tile(
+    p: &egui::Painter,
+    tile_rect: Rect,
+    tile_r: f32,
+    side: f32,
+    glow_mix: f32,
+    active: bool,
+    time_s: f32,
+    reduced_motion: bool,
+) {
     // Matte warm obsidian rounded-square tile (#14110F)
     p.rect_filled(tile_rect, Rounding::same(tile_r), TILE_OBSIDIAN);
 
@@ -122,8 +303,8 @@ pub fn paint_brand_logo(
     }
 }
 
-/// Paints the floating warm brushed-champagne & honey-gold 5-bar equalizer emblem
-/// directly on the CenterStage Studio sidebar & headers (no heavy circular border box).
+/// Paints the unified local CenterStage Audio rounded-square icon (`assets/centerstage.ico`)
+/// across sidebars, top headers, onboarding, and setup screens.
 pub fn paint_studio_brand_mark(
     ui: &mut Ui,
     id_salt: &str,
@@ -132,60 +313,19 @@ pub fn paint_studio_brand_mark(
     time_s: f32,
     reduced_motion: bool,
 ) {
-    let side = size.x.min(size.y).max(16.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    let hovered = resp.hovered();
-    let glow_mix = ui.ctx().animate_bool_with_time(
-        Id::new((id_salt, "studio_brand_glow")),
-        hovered || active,
-        0.18,
-    );
-    let p = ui.painter();
-    let c = rect.center();
-
-    // Very subtle soft ambient light behind floating bars (zero sharp ring edge)
-    let boost = 1.0 + 0.35 * glow_mix;
-    p.circle_filled(
-        c,
-        side * 0.42,
-        Color32::from_rgba_unmultiplied(238, 159, 66, (10.0 * boost).min(28.0) as u8),
-    );
-
-    let bar_w = (side * 0.132).max(2.4);
-    let bar_r = bar_w * 0.5;
-    let dx1 = side * 0.20;
-    let dx2 = side * 0.38;
-    let pulse_c = if active && !reduced_motion {
-        1.0 + 0.08 * (time_s * 3.0).sin()
-    } else {
-        1.0
-    };
-    let pulse_s = if active && !reduced_motion {
-        1.0 + 0.05 * (time_s * 2.4 + 1.1).sin()
-    } else {
-        1.0
-    };
-
-    let bars = [
-        (-dx2, side * 0.16, BAR_BRONZE),
-        (-dx1, side * 0.44 * pulse_s, BAR_CHAMPAGNE),
-        (0.0, side * 0.72 * pulse_c, BAR_GOLD),
-        (dx1, side * 0.44 * pulse_s, BAR_CHAMPAGNE),
-        (dx2, side * 0.16, BAR_BRONZE),
-    ];
-    for (ox, bh, col) in bars {
-        let r = Rect::from_center_size(Pos2::new(c.x + ox, c.y), Vec2::new(bar_w, bh));
-        p.rect_filled(r, Rounding::same(bar_r), col);
-    }
+    paint_brand_logo(ui, id_salt, size, active, time_s, reduced_motion);
 }
 
-/// 64x64 RGBA icon for `egui::ViewportBuilder::with_icon` (window title bar & live taskbar).
+/// 64x64 RGBA icon for `egui::ViewportBuilder::with_icon` loaded directly from `assets/centerstage.ico`.
 pub fn egui_window_icon() -> Arc<egui::IconData> {
-    let size = 64u32;
+    let ico_bytes = local_centerstage_ico_bytes();
+    let (width, height, rgba) = decode_ico_best_rgba(&ico_bytes, 64)
+        .or_else(|| decode_ico_best_rgba(EMBEDDED_CENTERSTAGE_ICO, 64))
+        .unwrap_or_else(|| (64, 64, render_brand_icon_rgba(64)));
     Arc::new(egui::IconData {
-        rgba: render_brand_icon_rgba(size),
-        width: size,
-        height: size,
+        rgba,
+        width,
+        height,
     })
 }
 
@@ -639,5 +779,22 @@ mod tests {
         assert!(svg.contains("#14110F"));
         assert!(svg.contains("#F2D2A9"));
         assert!(svg.contains("#EE9F42"));
+    }
+
+    #[test]
+    fn test_decode_ico_best_rgba_extracts_exact_embedded_local_asset_frames() {
+        let (w64, h64, rgba64) = decode_ico_best_rgba(EMBEDDED_CENTERSTAGE_ICO, 64)
+            .expect("decode 64x64 frame from assets/centerstage.ico");
+        assert_eq!((w64, h64), (64, 64));
+        assert_eq!(rgba64.len(), 64 * 64 * 4);
+        // Center pixel sits on the honey-gold middle bar (#EE9F42 -> 238, 159, 66), opaque.
+        let mid64 = ((32 * 64) + 32) * 4;
+        assert!(rgba64[mid64 + 3] > 240);
+        assert!(rgba64[mid64] > rgba64[mid64 + 2]);
+
+        let (w128, h128, rgba128) = decode_ico_best_rgba(EMBEDDED_CENTERSTAGE_ICO, 128)
+            .expect("decode 128x128 frame from assets/centerstage.ico");
+        assert_eq!((w128, h128), (128, 128));
+        assert_eq!(rgba128.len(), 128 * 128 * 4);
     }
 }

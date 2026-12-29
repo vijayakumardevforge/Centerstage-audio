@@ -11,13 +11,18 @@ use eframe::egui::{
     ViewportCommand,
 };
 
-use crate::audio_router::AudioRouter;
-use crate::core_audio::unmute_render_endpoints;
+use crate::audio_router::{apply_laptop_makeup_to_settings, detect_virtual_bridge_cable, AudioRouter};
+use crate::core_audio::{
+    get_default_render_endpoint_id, is_virtual_audio_name, set_default_render_endpoint,
+    set_render_endpoint_mute, set_render_endpoint_volume_pct, unmute_render_endpoints,
+};
 use crate::device_setup::{DeviceSetupState, SetupAction};
 use crate::media_decoder::{ffmpeg_path, refresh_ffmpeg_paths};
 use crate::models::{
-    ActiveSpeakerStatus, AppSettings, AudioDeviceInfo, ChannelMix, EngineTelemetry, EqSettings,
-    LayoutProfile, OutputBus, SpeakerRole, Test30sStatus,
+    apply_routing_preset_to_settings, apply_scanned_device_channels, device_channel_override_key,
+    recommended_routing_preset_for_setup, ActiveSpeakerStatus, AppSettings, AudioDeviceInfo,
+    ChannelMix, EngineTelemetry, EqSettings, LayoutProfile, OutputBus, RoutingMatrix,
+    RoutingPresetChoice, SpeakerRole, Test30sStatus,
 };
 use crate::profile_picker::{ProfilePickerAction, ProfilePickerState};
 use crate::settings_store::SettingsStore;
@@ -49,6 +54,7 @@ const MATRIX_COLS: [&str; 8] = ["FL", "FR", "FC", "LFE", "SL", "SR", "BL", "BR"]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Listen,
+    Channels,
     AdvancedSettings,
     SpeakersSync,
     TuningEq,
@@ -97,17 +103,50 @@ enum SelectedSpeaker {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RoutingPresetChoice {
-    Strict51,
-    MirrorAll,
-    FrontOnly,
-    SwapLR,
+enum DelayTrimChannel {
+    External,
+    Center,
+    Rear,
+    Woofer,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
+enum CalibratedOverrideAction {
+    SetLatencyMode(String),
+    SetAutoAlign(bool),
+    SetChannelDelayTrim {
+        channel: DelayTrimChannel,
+        next_ms: f64,
+    },
+    NudgeBtOffset {
+        bt_id: String,
+        delta_ms: f64,
+    },
+    SetBtOffsetExact {
+        bt_id: String,
+        next_ms: f64,
+    },
+    SetWooferCrossoverHz(f64),
+    SetStrictSubOnly(bool),
+    SetRoutingPreset(RoutingPresetChoice),
+    SetCenterBleed(f64),
+    SetMatrixCell {
+        row: usize,
+        col: usize,
+        value: f64,
+    },
+    UnlockOnly,
+}
+
+#[derive(Clone, PartialEq, Debug)]
 enum PendingReviewAction {
     SwapFrontCenter,
     ApplyRoutingPreset(RoutingPresetChoice),
+    OverrideCalibratedSetting {
+        setting_label: String,
+        change_desc: String,
+        action: CalibratedOverrideAction,
+    },
     ResetDefaults,
 }
 
@@ -140,10 +179,12 @@ pub struct CenterStageApp {
     confirm_reset_until: Option<Instant>,
     pending_action: Option<PendingReviewAction>,
     show_welcome_onboarding: bool,
+    focused_test_flow: bool,
     show_ffmpeg_help: bool,
     show_sync_steps: bool,
     show_manual_trim: bool,
     dismissed_ear_guide: bool,
+    selected_bt_tune_id: String,
     onboarding_opened_at: Instant,
 
     active_test_channel: String,
@@ -186,9 +227,30 @@ impl CenterStageApp {
         open_sub_fn: FilePickerFn,
     ) -> Self {
         apply_studio_theme(&cc.egui_ctx);
-        let settings = store.get();
+        let mut settings = store.get();
+        let mut devices = router.refresh_devices();
+        let render_ids: Vec<String> = devices
+            .iter()
+            .filter(|d| d.flow == "render" && d.is_active())
+            .map(|d| d.id.clone())
+            .collect();
+        let _ = crate::core_audio::restore_own_process_session_volumes(&render_ids);
+        if !settings.virtual_master_output && !settings.virtual_master_prev_default_id.is_empty() {
+            let cur_def = get_default_render_endpoint_id();
+            let cur_is_virtual = !cur_def.is_empty()
+                && devices.iter().any(|d| {
+                    d.id.eq_ignore_ascii_case(&cur_def)
+                        && is_virtual_audio_name(&d.name.to_lowercase())
+                });
+            if cur_is_virtual {
+                let _ = set_default_render_endpoint(&settings.virtual_master_prev_default_id);
+                devices = router.refresh_devices();
+            }
+            settings.virtual_master_prev_default_id.clear();
+            settings = store.save(settings, true);
+            router.update_settings(settings.clone());
+        }
         let telemetry = router.get_telemetry();
-        let devices = router.refresh_devices();
         let master_mute = router.master_mute();
 
         let init_tab = match settings.preferred_mode.as_str() {
@@ -204,8 +266,9 @@ impl CenterStageApp {
         router.set_mode(eng_mode);
 
         let device_setup = DeviceSetupState::new(&settings, &devices);
-        let profile_picker = ProfilePickerState::new(&settings, &devices);
-        let show_welcome_onboarding = !settings.device_configured && !profile_picker.visible;
+        let mut profile_picker = ProfilePickerState::new(&settings, &devices);
+        let (show_welcome_onboarding, picker_vis) = compute_initial_onboarding_visibility(&settings);
+        profile_picker.visible = picker_vis;
 
         let adv_draft_laptop_role = if settings.laptop_role_unlocked {
             settings.laptop_speaker_role
@@ -232,10 +295,12 @@ impl CenterStageApp {
             confirm_reset_until: None,
             pending_action: None,
             show_welcome_onboarding,
+            focused_test_flow: false,
             show_ffmpeg_help: false,
             show_sync_steps: true,
             show_manual_trim: false,
             dismissed_ear_guide: false,
+            selected_bt_tune_id: String::new(),
             onboarding_opened_at: Instant::now(),
             active_test_channel: "none".to_string(),
             tester_pan: 0.0,
@@ -285,14 +350,31 @@ impl CenterStageApp {
         }
     }
 
+    fn desired_engine_mode(&self) -> &'static str {
+        let modal_solo_playing = (self.device_setup.visible && !self.device_setup.testing_device_id.is_empty())
+            || (self.profile_picker.visible
+                && (!self.profile_picker.testing_device_id.is_empty()
+                    || self.profile_picker.sync_clap_playing));
+        desired_mode_for_state(
+            self.active_tab,
+            self.profile_picker.visible || self.device_setup.visible || self.show_welcome_onboarding,
+            self.test30_status.running || self.telemetry.auto_sync.running,
+            self.active_test_channel != "none" || self.telemetry.tester.playing || modal_solo_playing,
+            self.telemetry.media.loaded,
+        )
+    }
+
     fn switch_tab(&mut self, tab: NavTab, ctx: &egui::Context) {
         self.active_tab = tab;
+        if tab != NavTab::TestSync {
+            self.focused_test_flow = false;
+        }
         match tab {
-            NavTab::Listen => self.router.set_mode("live"),
-            NavTab::RoutingMedia => self.router.set_mode("media"),
-            NavTab::TestSync => self.router.set_mode("test"),
-            // Technical config tabs keep the active audio playback mode running uninterrupted
-            NavTab::AdvancedSettings | NavTab::SpeakersSync | NavTab::TuningEq => {}
+            NavTab::Listen | NavTab::RoutingMedia | NavTab::TestSync => {
+                self.router.set_mode(self.desired_engine_mode());
+            }
+            // Technical & Channels tabs keep the active playback engine running uninterrupted
+            NavTab::Channels | NavTab::AdvancedSettings | NavTab::SpeakersSync | NavTab::TuningEq => {}
         }
         if tab != NavTab::RoutingMedia && self.fullscreen {
             self.fullscreen = false;
@@ -301,12 +383,7 @@ impl CenterStageApp {
     }
 
     fn restore_active_tab_mode(&self) {
-        let mode = match self.active_tab {
-            NavTab::RoutingMedia => "media",
-            NavTab::TestSync => "test",
-            _ => "live",
-        };
-        self.router.set_mode(mode);
+        self.router.set_mode(self.desired_engine_mode());
     }
 
     fn stop_setup_test_tone(&self) {
@@ -350,13 +427,15 @@ impl CenterStageApp {
                     self.settings.rear_right_delay_ms = 0.0;
                 }
                 self.settings.auto_sync_enabled = true;
-                self.dismissed_ear_guide = false;
-                self.commit_settings(true);
+                self.settings.test_calibration_locked = true;
                 let msg = if self.telemetry.auto_sync.summary_message.is_empty() {
-                    "Auto-Sync calibration completed".to_string()
+                    "Auto-Sync calibration completed (delay settings locked)".to_string()
                 } else {
                     self.telemetry.auto_sync.summary_message.clone()
                 };
+                self.settings.test_calibrated_summary = msg.clone();
+                self.dismissed_ear_guide = false;
+                self.commit_settings(true);
                 self.show_toast(msg, false);
             }
             self.test30_status = self.router.get_30s_test_status();
@@ -377,8 +456,25 @@ impl CenterStageApp {
                 if let Some(xo) = adj.woofer_crossover_hz {
                     self.settings.woofer_crossover_hz = xo;
                 }
+                if let Some(rp) = adj.routing_preset {
+                    apply_routing_preset_to_settings(&mut self.settings, rp);
+                }
+                if let Some((ref lap_id, lap_role, gain_db)) = adj.laptop_makeup_gain {
+                    let split_fr = self.settings.configured_speakers.iter().any(|p| p.role == SpeakerRole::FrontLeft)
+                        && self.settings.configured_speakers.iter().any(|p| p.role == SpeakerRole::FrontRight);
+                    apply_laptop_makeup_to_settings(&mut self.settings, lap_id, lap_role, gain_db, split_fr);
+                }
+                if adj.lock_calibrated_values {
+                    self.settings.test_calibration_locked = true;
+                    self.settings.test_calibrated_summary = adj.summary.clone();
+                }
                 self.commit_settings(true);
                 self.show_toast(adj.summary, false);
+            }
+            // Keep Live audio forwarding running whenever 30s Test finishes or Cinema 5.1 has no file loaded
+            let want_mode = self.desired_engine_mode();
+            if want_mode == "live" && self.telemetry.mode == "test" {
+                self.router.set_mode("live");
             }
             self.master_mute = self.router.master_mute();
             if self.telemetry.media.loaded {
@@ -387,30 +483,20 @@ impl CenterStageApp {
             }
             self.restore_newly_connected_device_gains();
 
-            // Auto-stop active test tone if its target device disconnected
-            if self.active_test_channel != "none" && !self.device_setup.visible {
+            // Auto-stop active test tone only once router is settled in test mode and its target disconnected
+            if self.active_test_channel != "none"
+                && !self.device_setup.visible
+                && !self.profile_picker.visible
+                && self.telemetry.mode == "test"
+                && !self.telemetry.status.starts_with("Reconnecting")
+            {
                 let conn_cnt = connected_physical_count(&self.telemetry, &self.settings);
-                let still_ok = if !self.telemetry.active_speakers.is_empty() {
-                    match self.active_test_channel.as_str() {
-                        "fl" => self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::FrontLeft | SpeakerRole::FrontLR | SpeakerRole::MirrorAll)),
-                        "fr" => self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::FrontRight | SpeakerRole::FrontLR | SpeakerRole::MirrorAll)),
-                        "fc" => self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::Center | SpeakerRole::MirrorAll)),
-                        "sl" => self.settings.enable_rear && self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::RearLeft | SpeakerRole::MirrorAll)),
-                        "sr" => self.settings.enable_rear && self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::RearRight | SpeakerRole::MirrorAll)),
-                        "lfe" => self.settings.enable_woofer && self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::Subwoofer | SpeakerRole::MirrorAll)),
-                        "pan" => self.telemetry.active_speakers.iter().any(|sp| matches!(sp.role, SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::FrontRight | SpeakerRole::Center | SpeakerRole::MirrorAll)),
-                        _ => conn_cnt > 0,
-                    }
+                let still_ok = if self.active_test_channel == "pan" {
+                    tester_pad_cardspec(&self.telemetry, &self.settings, conn_cnt, "fl").2
+                        || tester_pad_cardspec(&self.telemetry, &self.settings, conn_cnt, "fr").2
+                        || tester_pad_cardspec(&self.telemetry, &self.settings, conn_cnt, "fc").2
                 } else {
-                    match self.active_test_channel.as_str() {
-                        "fl" | "fr" => !self.telemetry.active_external_id.is_empty(),
-                        "fc" => !self.telemetry.active_center_id.is_empty(),
-                        "sl" => self.settings.enable_rear && !self.telemetry.active_rear_id.is_empty(),
-                        "sr" => self.settings.enable_rear && !self.telemetry.active_rear_right_id.is_empty(),
-                        "lfe" => self.settings.enable_woofer && !self.telemetry.active_woofer_id.is_empty(),
-                        "pan" => !self.telemetry.active_external_id.is_empty() || !self.telemetry.active_center_id.is_empty(),
-                        _ => conn_cnt > 0,
-                    }
+                    tester_pad_cardspec(&self.telemetry, &self.settings, conn_cnt, &self.active_test_channel).2
                 };
                 if !still_ok {
                     self.active_test_channel = "none".to_string();
@@ -516,7 +602,14 @@ impl CenterStageApp {
                     self.fullscreen = false;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 }
-            } else if inp.key_pressed(egui::Key::Space) && ctx.memory(|m| m.focused().is_none()) {
+            } else if inp.key_pressed(egui::Key::Space)
+                && ctx.memory(|m| m.focused().is_none())
+                && !self.show_welcome_onboarding
+                && !self.profile_picker.visible
+                && !self.device_setup.visible
+                && !self.test30_status.running
+                && !self.focused_test_flow
+            {
                 if self.telemetry.running {
                     self.router.stop();
                 } else {
@@ -565,6 +658,7 @@ impl CenterStageApp {
 
             let main_items = [
                 (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                (NavTab::Channels, VectorIcon::Sliders, "Channels"),
                 (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
                 (NavTab::TestSync, VectorIcon::Refresh, "Test & Sync"),
             ];
@@ -593,7 +687,7 @@ impl CenterStageApp {
                 }
             }
 
-            let avail_bottom = (ui.available_height() - 82.0).max(8.0);
+            let avail_bottom = (ui.available_height() - 114.0).max(8.0);
             ui.add_space(avail_bottom);
 
             let ctx_copy = ui.ctx().clone();
@@ -618,6 +712,11 @@ impl CenterStageApp {
                 ) {
                     self.switch_tab(NavTab::Listen, &ctx_copy);
                 }
+            }
+            ui.add_space(2.0);
+            if sidebar_util_button(ui, VectorIcon::Test, "Instructions", self.show_welcome_onboarding) {
+                self.show_welcome_onboarding = true;
+                self.onboarding_opened_at = Instant::now();
             }
             ui.add_space(2.0);
             if sidebar_util_button(ui, VectorIcon::Info, "About", self.show_about) {
@@ -656,6 +755,7 @@ impl CenterStageApp {
             let tabs: &[(NavTab, VectorIcon, &str)] = if show_brand_inline && self.show_advanced {
                 &[
                     (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                    (NavTab::Channels, VectorIcon::Sliders, "Channels"),
                     (NavTab::AdvancedSettings, VectorIcon::Sliders, "Overrides"),
                     (NavTab::SpeakersSync, VectorIcon::Speakers, "Speakers"),
                     (NavTab::TuningEq, VectorIcon::Bars, "EQ"),
@@ -665,6 +765,7 @@ impl CenterStageApp {
             } else {
                 &[
                     (NavTab::Listen, VectorIcon::Waveform, "Mixer"),
+                    (NavTab::Channels, VectorIcon::Sliders, "Channels"),
                     (NavTab::RoutingMedia, VectorIcon::Movie, "Cinema 5.1"),
                     (NavTab::TestSync, VectorIcon::Refresh, "Test & Sync"),
                 ]
@@ -855,6 +956,24 @@ impl CenterStageApp {
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.settings.virtual_master_output
+                            && self.telemetry.virtual_bridge_installed
+                            && self.telemetry.warning.contains("Virtual Master")
+                        {
+                            if pill_chrome_button(
+                                ui,
+                                Some(VectorIcon::Check),
+                                "Enable Virtual Master",
+                                false,
+                                STATUS_SUCCESS,
+                                "Route Windows default through Virtual Master Cable for 0% L/R bleed in browsers",
+                            ) {
+                                if let Some(cable) = detect_virtual_bridge_cable(&self.devices) {
+                                    self.activate_virtual_master_bridge(&cable);
+                                    self.commit_settings(true);
+                                }
+                            }
+                        }
                         if pill_chrome_button(
                             ui,
                             Some(VectorIcon::Refresh),
@@ -950,6 +1069,7 @@ impl CenterStageApp {
                             let live_badge = match self.telemetry.mode.as_str() {
                                 "media" => "5.1 Split Active",
                                 "test" => "Tester Active",
+                                _ if self.telemetry.virtual_bridge_active => "Virtual Master",
                                 _ => "Live Center-Fill",
                             };
                             Frame::none()
@@ -1273,6 +1393,9 @@ impl CenterStageApp {
                     quick_mode,
                     ACCENT_CYAN,
                     |idx| {
+                        let front_only_active = self.settings.matrix.ext_left.fl == 1.0
+                            && self.settings.matrix.lap_left.fc == 0.0
+                            && self.settings.matrix.lap_left.fl == 0.0;
                         match idx {
                             0 => {
                                 self.settings.center_algorithm = "fast_center".to_string();
@@ -1280,8 +1403,10 @@ impl CenterStageApp {
                                 self.settings.center_gain_db = 1.5;
                                 self.settings.external_gain_db = 0.0;
                                 self.settings.center_bleed_ext = 0.0;
-                                self.settings.matrix.ext_left.fc = 0.0;
-                                self.settings.matrix.ext_right.fc = 0.0;
+                                if !front_only_active {
+                                    self.settings.matrix.ext_left.fc = 0.0;
+                                    self.settings.matrix.ext_right.fc = 0.0;
+                                }
                                 self.settings.laptop_eq.enabled = true;
                                 self.settings.laptop_eq.high_pass_hz = 165.0;
                                 self.settings.laptop_eq.presence_gain_db = 2.0;
@@ -1293,8 +1418,10 @@ impl CenterStageApp {
                                 self.settings.center_gain_db = 0.0;
                                 self.settings.external_gain_db = 0.0;
                                 self.settings.center_bleed_ext = 0.25;
-                                self.settings.matrix.ext_left.fc = 0.25;
-                                self.settings.matrix.ext_right.fc = 0.25;
+                                if !front_only_active {
+                                    self.settings.matrix.ext_left.fc = 0.25;
+                                    self.settings.matrix.ext_right.fc = 0.25;
+                                }
                                 self.settings.laptop_eq.enabled = true;
                                 self.settings.laptop_eq.high_pass_hz = 135.0;
                                 self.settings.laptop_eq.presence_gain_db = 0.8;
@@ -1306,8 +1433,10 @@ impl CenterStageApp {
                                 self.settings.center_gain_db = 2.5;
                                 self.settings.external_gain_db = -4.5;
                                 self.settings.center_bleed_ext = 0.0;
-                                self.settings.matrix.ext_left.fc = 0.0;
-                                self.settings.matrix.ext_right.fc = 0.0;
+                                if !front_only_active {
+                                    self.settings.matrix.ext_left.fc = 0.0;
+                                    self.settings.matrix.ext_right.fc = 0.0;
+                                }
                                 self.settings.soft_limiter = true;
                                 self.settings.laptop_eq.enabled = true;
                                 self.settings.laptop_eq.high_pass_hz = 185.0;
@@ -1330,12 +1459,21 @@ impl CenterStageApp {
             // Card 3: Sync Preset (Ultra-Low / Balanced / Smooth)
             studio_card(&mut cols[2], |ui| {
                 ui.set_min_height(card_h);
-                ui.label(
-                    RichText::new("Sync Preset")
-                        .size(13.8)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Sync Preset")
+                            .size(13.8)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if self.settings.test_calibration_locked {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if render_test_locked_pill(ui) {
+                                self.request_unlock_all_calibrated();
+                            }
+                        });
+                    }
+                });
                 ui.label(
                     RichText::new(if any_bt {
                         "Balance lip-sync speed against Bluetooth stability"
@@ -1362,12 +1500,7 @@ impl CenterStageApp {
                     cur_lat,
                     ACCENT_CYAN,
                     |idx| {
-                        self.settings.latency_mode = match idx {
-                            0 => "ultra".to_string(),
-                            2 => "smooth".to_string(),
-                            _ => "balanced".to_string(),
-                        };
-                        persist_dirty = true;
+                        persist_dirty |= self.select_latency_mode_guarded(idx);
                     },
                 );
                 ui.add_space(9.0);
@@ -1479,7 +1612,7 @@ impl CenterStageApp {
                 SelectedSpeaker::ExtLeft => (
                     &mut self.settings.external_gain_db,
                     &mut self.settings.mute_external,
-                    -24.0..=12.0,
+                    -24.0..=18.0,
                     0.0,
                 ),
                 SelectedSpeaker::ExtRight => {
@@ -1487,14 +1620,14 @@ impl CenterStageApp {
                         (
                             &mut self.settings.front_right_gain_db,
                             &mut self.settings.mute_front_right,
-                            -24.0..=12.0,
+                            -24.0..=18.0,
                             0.0,
                         )
                     } else {
                         (
                             &mut self.settings.external_gain_db,
                             &mut self.settings.mute_external,
-                            -24.0..=12.0,
+                            -24.0..=18.0,
                             0.0,
                         )
                     }
@@ -1502,7 +1635,7 @@ impl CenterStageApp {
                 SelectedSpeaker::Center => (
                     &mut self.settings.center_gain_db,
                     &mut self.settings.mute_laptop,
-                    -24.0..=12.0,
+                    -24.0..=18.0,
                     1.0,
                 ),
                 SelectedSpeaker::RearLeft => (
@@ -1831,6 +1964,9 @@ impl CenterStageApp {
                     );
                 });
 
+                ui.add_space(12.0);
+                persist_dirty |= self.render_virtual_master_bridge_box(ui, "adv_vm");
+
                 ui.add_space(14.0);
                 ui.label(
                     RichText::new("Manual Per-Channel Delay Trim")
@@ -1899,7 +2035,16 @@ impl CenterStageApp {
                     });
 
                 ui.add_space(10.0);
-                ui.label(RichText::new("Bluetooth Buffer / Sync Stability").size(12.0).color(TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Bluetooth Buffer / Sync Stability").size(12.0).color(TEXT_MUTED));
+                    if self.settings.test_calibration_locked {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if render_test_locked_pill(ui) {
+                                self.request_unlock_all_calibrated();
+                            }
+                        });
+                    }
+                });
                 ui.add_space(4.0);
                 let cur_lat = match self.settings.latency_mode.as_str() {
                     "low" | "ultra" => 0,
@@ -1912,12 +2057,7 @@ impl CenterStageApp {
                     cur_lat,
                     ACCENT_CYAN,
                     |idx| {
-                        self.settings.latency_mode = match idx {
-                            0 => "ultra".to_string(),
-                            2 => "smooth".to_string(),
-                            _ => "balanced".to_string(),
-                        };
-                        persist_dirty = true;
+                        persist_dirty |= self.select_latency_mode_guarded(idx);
                     },
                 );
 
@@ -2140,6 +2280,15 @@ impl CenterStageApp {
                     "render",
                     "Auto (Built-in / Secondary Output)",
                 );
+                let cap_auto_lbl = if self.settings.virtual_master_output {
+                    if let Some(cable) = detect_virtual_bridge_cable(&self.devices) {
+                        format!("Auto (Virtual Master: {})", cable.driver_label)
+                    } else {
+                        "Auto (Loopback from Front L/R)".to_string()
+                    }
+                } else {
+                    "Auto (Loopback from Front L/R)".to_string()
+                };
                 persist_dirty |= device_combo(
                     ui,
                     "dev_cap",
@@ -2147,8 +2296,9 @@ impl CenterStageApp {
                     &mut self.settings.capture_device_id,
                     &self.devices,
                     "capture",
-                    "Auto (Loopback from Front L/R)",
+                    &cap_auto_lbl,
                 );
+                persist_dirty |= self.render_virtual_master_bridge_box(ui, "sync_vm");
 
                 // Collapsible Saved / Optional Surround & Disconnected Devices section (collapsed by default)
                 ui.add_space(4.0);
@@ -2208,12 +2358,20 @@ impl CenterStageApp {
             cols[1].vertical(|ui| {
                 studio_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Delay & Sync Timing")
-                                .size(15.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Delay & Sync Timing")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            if self.settings.test_calibration_locked {
+                                ui.add_space(4.0);
+                                if render_test_locked_pill(ui) {
+                                    self.request_unlock_all_calibrated();
+                                }
+                            }
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if primary_button(
                                 ui,
@@ -2261,12 +2419,7 @@ impl CenterStageApp {
                         cur_lat,
                         ACCENT_CYAN,
                         |idx| {
-                            self.settings.latency_mode = match idx {
-                                0 => "ultra".to_string(),
-                                2 => "smooth".to_string(),
-                                _ => "balanced".to_string(),
-                            };
-                            persist_dirty = true;
+                            persist_dirty |= self.select_latency_mode_guarded(idx);
                         },
                     );
                 });
@@ -2423,17 +2576,25 @@ impl CenterStageApp {
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                let prev_sub = self.settings.strict_sub_only;
+                                let mut sub_tmp = prev_sub;
                                 if toggle_switch(
                                     ui,
                                     "sw_strict_sub",
-                                    &mut self.settings.strict_sub_only,
+                                    &mut sub_tmp,
                                     ACCENT_AMBER,
                                     "Play pure low-frequency acoustic resonance ('bom bom' bass only) with steep 48 dB/oct filtering — blocks song, vocals, and mids",
                                 ) {
-                                    if self.settings.strict_sub_only && self.settings.woofer_crossover_hz > 105.0 {
-                                        self.settings.woofer_crossover_hz = 88.0;
+                                    if self.try_or_confirm_calibrated(
+                                        "Subwoofer Boom-Only Mode",
+                                        format!(
+                                            "{} pure low-frequency boom-only isolation?",
+                                            if sub_tmp { "Enable" } else { "Disable" }
+                                        ),
+                                        CalibratedOverrideAction::SetStrictSubOnly(sub_tmp),
+                                    ) {
+                                        persist_dirty = true;
                                     }
-                                    persist_dirty = true;
                                 }
                                 ui.label(
                                     RichText::new("Pure Sub / Boom Only (LFE Bass)")
@@ -2443,9 +2604,9 @@ impl CenterStageApp {
                             });
 
                             ui.add_space(6.0);
-                            let mut xo = self.settings.woofer_crossover_hz as f32;
+                            let prev_xo = self.settings.woofer_crossover_hz;
                             let xo_max = if self.settings.strict_sub_only { 105.0 } else { 220.0 };
-                            if xo > xo_max { xo = xo_max; }
+                            let mut xo = (prev_xo as f32).min(xo_max);
                             let (c2, s2) = studio_slider(
                                 ui,
                                 "sl_woof_xo",
@@ -2457,8 +2618,20 @@ impl CenterStageApp {
                                 "Frequencies below this cutoff go to subwoofer (lower = pure boom-only resonance, zero song/voice)",
                                 |v| format!("{:.0} Hz", v),
                             );
-                            if c2 { self.settings.woofer_crossover_hz = xo as f64; live_dirty = true; }
-                            if s2 { persist_dirty = true; }
+                            if (c2 || s2) && (xo as f64 - prev_xo).abs() > 0.4 {
+                                let next_xo = xo as f64;
+                                if self.settings.test_calibration_locked {
+                                    self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+                                        setting_label: "Subwoofer Crossover Frequency".to_string(),
+                                        change_desc: format!("Change subwoofer cutoff from {:.0} Hz to {:.0} Hz?", prev_xo, next_xo),
+                                        action: CalibratedOverrideAction::SetWooferCrossoverHz(next_xo),
+                                    });
+                                } else {
+                                    self.settings.woofer_crossover_hz = next_xo;
+                                    if c2 { live_dirty = true; }
+                                    if s2 { persist_dirty = true; }
+                                }
+                            }
                         }
                     }
                 });
@@ -2584,7 +2757,8 @@ impl CenterStageApp {
                 if s3 { persist_dirty = true; }
 
                 ui.add_space(8.0);
-                let mut bleed = (self.settings.center_bleed_ext * 100.0) as f32;
+                let prev_bleed = self.settings.center_bleed_ext;
+                let mut bleed = (prev_bleed * 100.0) as f32;
                 let (c4, s4) = studio_slider(
                     ui,
                     "adv_bleed",
@@ -2596,14 +2770,26 @@ impl CenterStageApp {
                     "Center -> Front Bleed: blends a portion of center dialogue into front left/right for wider sound",
                     |v| format!("{:.0}%", v),
                 );
-                if c4 {
-                    let b = (bleed / 100.0) as f64;
-                    self.settings.center_bleed_ext = b;
-                    self.settings.matrix.ext_left.fc = b;
-                    self.settings.matrix.ext_right.fc = b;
-                    live_dirty = true;
+                let next_bleed = (bleed / 100.0) as f64;
+                if (c4 || s4) && (next_bleed - prev_bleed).abs() > 0.005 {
+                    if self.settings.test_calibration_locked {
+                        self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+                            setting_label: "Center -> Front Bleed".to_string(),
+                            change_desc: format!(
+                                "Change center-to-front dialogue bleed from {:.0}% to {:.0}%?",
+                                prev_bleed * 100.0,
+                                next_bleed * 100.0
+                            ),
+                            action: CalibratedOverrideAction::SetCenterBleed(next_bleed),
+                        });
+                    } else {
+                        self.settings.center_bleed_ext = next_bleed;
+                        self.settings.matrix.ext_left.fc = next_bleed;
+                        self.settings.matrix.ext_right.fc = next_bleed;
+                        if c4 { live_dirty = true; }
+                        if s4 { persist_dirty = true; }
+                    }
                 }
-                if s4 { persist_dirty = true; }
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -3115,16 +3301,24 @@ impl CenterStageApp {
                         .size(12.0)
                         .color(TEXT_MUTED),
                 );
-                if self.settings.show_technical_details {
+                if self.settings.test_calibration_locked || self.settings.show_technical_details {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(
-                            ui,
-                            "sw_edit_matrix",
-                            &mut self.show_matrix_editor,
-                            ACCENT_CYAN,
-                            "Expand raw 7x8 channel routing grid",
-                        ) {}
-                        ui.label(RichText::new("Edit Matrix").size(12.5).color(TEXT_PRIMARY));
+                        if self.settings.show_technical_details {
+                            if toggle_switch(
+                                ui,
+                                "sw_edit_matrix",
+                                &mut self.show_matrix_editor,
+                                ACCENT_CYAN,
+                                "Expand raw 7x8 channel routing grid",
+                            ) {}
+                            ui.label(RichText::new("Edit Matrix").size(12.5).color(TEXT_PRIMARY));
+                            ui.add_space(10.0);
+                        }
+                        if self.settings.test_calibration_locked {
+                            if render_test_locked_pill(ui) {
+                                self.request_unlock_all_calibrated();
+                            }
+                        }
                     });
                 }
             });
@@ -3156,6 +3350,7 @@ impl CenterStageApp {
             let is_hp_only = m.ext_left.fl == 1.0 && m.lap_left.fc == 0.0 && m.lap_left.fl == 0.0;
             let is_swapped = m.ext_left.fr == 1.0 && m.ext_right.fl == 1.0;
 
+            let mut clicked_preset: Option<RoutingPresetChoice> = None;
             ui.columns(4, |cols| {
                 if routing_preset_card(
                     &mut cols[0],
@@ -3165,8 +3360,7 @@ impl CenterStageApp {
                     ACCENT_AMBER,
                     RoutingPresetChoice::Strict51,
                 ) {
-                    self.pending_action =
-                        Some(PendingReviewAction::ApplyRoutingPreset(RoutingPresetChoice::Strict51));
+                    clicked_preset = Some(RoutingPresetChoice::Strict51);
                 }
 
                 if routing_preset_card(
@@ -3177,8 +3371,7 @@ impl CenterStageApp {
                     ACCENT_CYAN,
                     RoutingPresetChoice::MirrorAll,
                 ) {
-                    self.pending_action =
-                        Some(PendingReviewAction::ApplyRoutingPreset(RoutingPresetChoice::MirrorAll));
+                    clicked_preset = Some(RoutingPresetChoice::MirrorAll);
                 }
 
                 if routing_preset_card(
@@ -3189,8 +3382,7 @@ impl CenterStageApp {
                     ACCENT_CYAN,
                     RoutingPresetChoice::FrontOnly,
                 ) {
-                    self.pending_action =
-                        Some(PendingReviewAction::ApplyRoutingPreset(RoutingPresetChoice::FrontOnly));
+                    clicked_preset = Some(RoutingPresetChoice::FrontOnly);
                 }
 
                 if routing_preset_card(
@@ -3201,14 +3393,26 @@ impl CenterStageApp {
                     ACCENT_CYAN,
                     RoutingPresetChoice::SwapLR,
                 ) {
-                    self.pending_action =
-                        Some(PendingReviewAction::ApplyRoutingPreset(RoutingPresetChoice::SwapLR));
+                    clicked_preset = Some(RoutingPresetChoice::SwapLR);
                 }
             });
+            if let Some(choice) = clicked_preset {
+                if self.settings.test_calibration_locked {
+                    self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+                        setting_label: "5.1 / 7.1 Channel Routing".to_string(),
+                        change_desc: format!("Switch channel routing to \"{}\"?", choice.label()),
+                        action: CalibratedOverrideAction::SetRoutingPreset(choice),
+                    });
+                } else {
+                    self.pending_action = Some(PendingReviewAction::ApplyRoutingPreset(choice));
+                }
+            }
 
             // Collapsible Raw Routing Percentage Grid (active cells highlighted, 0% dimmed)
             if self.settings.show_technical_details && self.show_matrix_editor {
                 ui.add_space(12.0);
+                let mut pending_matrix_cell: Option<(usize, usize, f64, &str)> = None;
+                let mat_locked = self.settings.test_calibration_locked;
                 egui::Grid::new("routing_matrix_grid_v2")
                     .striped(true)
                     .spacing([10.0, 6.0])
@@ -3220,7 +3424,7 @@ impl CenterStageApp {
                         }
                         ui.end_row();
 
-                        let mut edit_row = |ui: &mut Ui, label: &str, col: Color32, mix: &mut ChannelMix| {
+                        let mut edit_row = |ui: &mut Ui, row_idx: usize, label: &str, col: Color32, mix: &mut ChannelMix| {
                             ui.label(RichText::new(label).size(12.0).color(col));
                             let vals: [&mut f64; 8] = [
                                 &mut mix.fl,
@@ -3232,8 +3436,9 @@ impl CenterStageApp {
                                 &mut mix.bl,
                                 &mut mix.br,
                             ];
-                            for v in vals {
-                                let mut pct = (*v * 100.0) as f32;
+                            for (col_idx, v) in vals.into_iter().enumerate() {
+                                let prev_pct = (*v * 100.0) as f32;
+                                let mut pct = prev_pct;
                                 let is_active = pct > 0.5;
                                 let cell_bg = if is_active {
                                     Color32::from_rgb(48, 37, 25)
@@ -3251,11 +3456,20 @@ impl CenterStageApp {
                                             .speed(1.0)
                                             .suffix("%"),
                                     );
-                                    if dv.changed() {
-                                        *v = (pct / 100.0) as f64;
-                                        live_dirty = true;
+                                    if dv.changed() && (pct - prev_pct).abs() > 0.1 {
+                                        if mat_locked {
+                                            pending_matrix_cell = Some((
+                                                row_idx,
+                                                col_idx,
+                                                (pct / 100.0) as f64,
+                                                MATRIX_COLS[col_idx],
+                                            ));
+                                        } else {
+                                            *v = (pct / 100.0) as f64;
+                                            live_dirty = true;
+                                        }
                                     }
-                                    if dv.drag_stopped() {
+                                    if dv.drag_stopped() && !mat_locked {
                                         persist_dirty = true;
                                     }
                                 });
@@ -3289,14 +3503,21 @@ impl CenterStageApp {
                             short_device_label(&self.telemetry.woofer_device_name, "Subwoofer")
                         };
 
-                        edit_row(ui, &format!("FL: {ext_tag}"), ACCENT_CYAN, &mut self.settings.matrix.ext_left);
-                        edit_row(ui, &format!("FR: {ext_tag}"), ACCENT_CYAN, &mut self.settings.matrix.ext_right);
-                        edit_row(ui, &format!("FC L: {ctr_tag}"), ACCENT_AMBER, &mut self.settings.matrix.lap_left);
-                        edit_row(ui, &format!("FC R: {ctr_tag}"), ACCENT_AMBER, &mut self.settings.matrix.lap_right);
-                        edit_row(ui, &format!("SL: {rl_tag}"), ACCENT_CYAN, &mut self.settings.matrix.rear_left);
-                        edit_row(ui, &format!("SR: {rr_tag}"), ACCENT_CYAN, &mut self.settings.matrix.rear_right);
-                        edit_row(ui, &format!("LFE: {wf_tag}"), ACCENT_CYAN, &mut self.settings.matrix.woofer);
+                        edit_row(ui, 0, &format!("FL: {ext_tag}"), ACCENT_CYAN, &mut self.settings.matrix.ext_left);
+                        edit_row(ui, 1, &format!("FR: {ext_tag}"), ACCENT_CYAN, &mut self.settings.matrix.ext_right);
+                        edit_row(ui, 2, &format!("FC L: {ctr_tag}"), ACCENT_AMBER, &mut self.settings.matrix.lap_left);
+                        edit_row(ui, 3, &format!("FC R: {ctr_tag}"), ACCENT_AMBER, &mut self.settings.matrix.lap_right);
+                        edit_row(ui, 4, &format!("SL: {rl_tag}"), ACCENT_CYAN, &mut self.settings.matrix.rear_left);
+                        edit_row(ui, 5, &format!("SR: {rr_tag}"), ACCENT_CYAN, &mut self.settings.matrix.rear_right);
+                        edit_row(ui, 6, &format!("LFE: {wf_tag}"), ACCENT_CYAN, &mut self.settings.matrix.woofer);
                     });
+                if let Some((row, col, value, col_lbl)) = pending_matrix_cell {
+                    self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+                        setting_label: "Custom Routing Matrix".to_string(),
+                        change_desc: format!("Set {} matrix weight to {:.0}%?", col_lbl, value * 100.0),
+                        action: CalibratedOverrideAction::SetMatrixCell { row, col, value },
+                    });
+                }
             }
         });
 
@@ -3312,7 +3533,7 @@ impl CenterStageApp {
     // -------------------------------------------------------------------------
     fn render_30s_test_card(&mut self, ui: &mut Ui) {
         let st = self.test30_status.clone();
-        let total_s = if st.total_sec > 1.0 { st.total_sec } else { 30.0 };
+        let total_s = if st.total_sec > 1.0 { st.total_sec } else { 18.0 };
         let pct = (st.elapsed_sec / total_s).clamp(0.0, 1.0) as f32;
         let has_data = st.running || st.completed || !st.channel_results.is_empty() || !st.error.is_empty();
         let border_col = if st.running {
@@ -3333,7 +3554,7 @@ impl CenterStageApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let avail_w = ui.available_width();
-                let btn_reserve = if st.running { 195.0_f32 } else { 225.0_f32 };
+                let btn_reserve = if st.running { 205.0_f32 } else { 235.0_f32 };
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
                         Vec2::new((avail_w - btn_reserve - 10.0).max(200.0), 0.0),
@@ -3342,19 +3563,20 @@ impl CenterStageApp {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("30-Second Full Test & Auto-Sync")
+                                    RichText::new("Adaptive Channel & Auto-Sync Test")
                                         .size(14.8)
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.add_space(6.0);
                                 let (badge_txt, badge_col) = match st.phase.as_str() {
-                                    "freq" => ("Frequency Sweep", ACCENT_CYAN),
-                                    "latency" => ("Latency Rounds", ACCENT_AMBER),
+                                    "freq" => ("Channel Sweep", ACCENT_CYAN),
+                                    "latency" => ("Early-Lock Sync", ACCENT_AMBER),
                                     "adjust" => ("Auto-Adjusting", ACCENT_AMBER),
                                     "verify" => ("Sync Verify", STATUS_SUCCESS),
+                                    "done" if st.converged_early => ("Early Lock", STATUS_SUCCESS),
                                     "done" => ("Synced", STATUS_SUCCESS),
-                                    _ => ("Ready", TEXT_DIM),
+                                    _ => ("Adaptive", TEXT_DIM),
                                 };
                                 Frame::none()
                                     .fill(badge_col.linear_multiply(0.14))
@@ -3372,7 +3594,7 @@ impl CenterStageApp {
                             } else if st.completed && !st.summary.is_empty() {
                                 st.summary.clone()
                             } else {
-                                "Plays tone sweeps on every assigned channel, measures live Hz & 5 uninterrupted Bluetooth latency rounds, auto-adjusts offsets/buffer, and plays a synced lock chime.".to_string()
+                                "Adapts duration to your connected speakers: sweeps each channel, locks Bluetooth sync within ±2 ms (stops early once locked), and plays a confirmation chime.".to_string()
                             };
                             ui.add(
                                 Label::new(
@@ -3392,19 +3614,20 @@ impl CenterStageApp {
                                 "Stop Test",
                                 true,
                                 STATUS_RED,
-                                "Cancel the 30-second test and return immediately to normal playback",
+                                "Cancel the sync test and return immediately to normal playback",
                             ) {
                                 self.router.stop_30s_test();
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(format!("{:.1} / {:.0}s", st.elapsed_sec, total_s))
+                                RichText::new(format!("{:.1} / ~{:.0}s", st.elapsed_sec, total_s))
                                     .size(12.5)
                                     .strong()
                                     .family(FontFamily::Monospace)
                                     .color(ACCENT_CYAN),
                             );
-                        } else if primary_button(ui, Some(VectorIcon::Test), "Run 30s Test & Auto-Sync", ACCENT_CYAN) {
+                        } else if primary_button(ui, Some(VectorIcon::Test), "Run Adaptive Test & Sync", ACCENT_CYAN) {
+                            self.focused_test_flow = true;
                             self.active_test_channel = "none".to_string();
                             self.router.set_tester(false, "none", 0.0, self.tester_vol);
                             self.router.start_30s_test();
@@ -3429,13 +3652,18 @@ impl CenterStageApp {
                         ui.painter().rect_filled(fill_rect, Rounding::same(4.0), fill_col);
                     }
                     ui.add_space(3.0);
+                    let p2_lbl = if st.max_rounds_per_bt > 0 {
+                        format!("2. Early-Lock Sync (up to {}x/BT)", st.max_rounds_per_bt)
+                    } else {
+                        "2. Clock & Buffer Verify".to_string()
+                    };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("0-16s Freq & Channel Sweep").size(10.0).color(TEXT_DIM));
+                        ui.label(RichText::new("1. Channel Sweep").size(10.0).color(TEXT_DIM));
                         ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                            ui.label(RichText::new("16-24s Latency Rounds (5x)").size(10.0).color(TEXT_DIM));
+                            ui.label(RichText::new(p2_lbl).size(10.0).color(TEXT_DIM));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new("24-30s Adjust & Sync Chime").size(10.0).color(TEXT_DIM));
+                            ui.label(RichText::new("3. Adjust & Sync Chime").size(10.0).color(TEXT_DIM));
                         });
                     });
 
@@ -3564,28 +3792,40 @@ impl CenterStageApp {
                                 );
                             });
                     }
+                    if !st.quiet_mic_bt_names.is_empty() && !st.running {
+                        ui.add_space(6.0);
+                        Frame::none()
+                            .fill(ACCENT_AMBER.linear_multiply(0.10))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.55)))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .rounding(Rounding::same(8.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "Quiet earbud / BT tip ({}): mic couldn't hear chirps clearly — hold 1 earbud near your laptop mic to re-test, OR tap Sync Clap and slide BT Delay Fine-Tune below.",
+                                            st.quiet_mic_bt_names.join(", ")
+                                        ))
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
                 }
             });
     }
 
     fn render_tester_tab(&mut self, ui: &mut Ui) {
-        let conn_count = connected_physical_count(&self.telemetry, &self.settings);
-        let front_or_center_ok = if !self.telemetry.active_speakers.is_empty() {
-            self.telemetry.active_speakers.iter().any(|sp| {
-                matches!(
-                    sp.role,
-                    SpeakerRole::FrontLR
-                        | SpeakerRole::FrontLeft
-                        | SpeakerRole::FrontRight
-                        | SpeakerRole::Center
-                        | SpeakerRole::MirrorAll
-                )
-            })
-        } else {
-            !self.telemetry.active_external_id.is_empty()
-                || !self.telemetry.active_center_id.is_empty()
-        };
-        let time_s = ui.ctx().input(|i| i.time) as f32;
+        if is_focused_testing_active(
+            self.active_tab == NavTab::TestSync,
+            self.focused_test_flow,
+            self.test30_status.running,
+        ) {
+            self.render_focused_testing_view(ui);
+            return;
+        }
 
         // Stitch Step 2 Header Strip
         ui.horizontal(|ui| {
@@ -3624,6 +3864,10 @@ impl CenterStageApp {
         });
         ui.add_space(10.0);
 
+        // Live Windows System Audio + Endpoint Readiness monitor
+        self.render_system_audio_monitor_strip(ui);
+        ui.add_space(10.0);
+
         // Live 30-Second Full Test & Auto-Sync Calibration Panel
         self.render_30s_test_card(ui);
         ui.add_space(12.0);
@@ -3636,257 +3880,7 @@ impl CenterStageApp {
         ui.horizontal_top(|ui| {
             // Left (7/12): Interactive Room Speaker Map (3x2 spatial grid + sweeps)
             ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                studio_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                RichText::new("Room Speaker Map")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new("Click any active pad to play a chime strictly on that physical speaker")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            Frame::none()
-                                .fill(BG_CONTROL)
-                                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                                .inner_margin(Margin::symmetric(9.0, 3.0))
-                                .rounding(Rounding::same(99.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{conn_count} active"))
-                                            .size(10.8)
-                                            .color(TEXT_MUTED),
-                                    );
-                                });
-                        });
-                    });
-
-                    // Live Plain-English Test Guidance strip
-                    ui.add_space(8.0);
-                    Frame::none()
-                        .fill(BG_CARD_LOW)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.active_test_channel != "none" {
-                                ACCENT_CYAN.linear_multiply(0.75)
-                            } else {
-                                BORDER_LINE
-                            },
-                        ))
-                        .inner_margin(Margin::symmetric(12.0, 6.0))
-                        .rounding(Rounding::same(8.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let dot_col = if self.active_test_channel != "none" {
-                                    ACCENT_CYAN
-                                } else if conn_count > 0 {
-                                    STATUS_SUCCESS
-                                } else {
-                                    ACCENT_AMBER
-                                };
-                                let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                                ui.painter().circle_filled(dr.center(), 3.2_f32, dot_col);
-                                let guide_txt = if self.active_test_channel != "none" {
-                                    format!(
-                                        "Playing {} test tone across your real connected hardware — click Stop Tone or tap the pad again when done.",
-                                        self.active_test_channel.to_uppercase()
-                                    )
-                                } else if conn_count == 0 {
-                                    "No speakers connected yet — plug in headphones or turn on a speaker in Step 1.".to_string()
-                                } else {
-                                    "Active pads highlight when playing; dashed pads are optional or not connected yet.".to_string()
-                                };
-                                ui.add(Label::new(RichText::new(guide_txt).size(11.3).color(TEXT_MUTED)).wrap());
-                            });
-                        });
-                    ui.add_space(10.0);
-
-                    // 3x2 Room Spatial Grid: Row 1 (FL, FC Center, FR), Row 2 (SL Rear L, SR Rear R, LFE Sub)
-                    ui.columns(3, |cols| {
-                        let grid_pads = [
-                            ("fl", ACCENT_CYAN),
-                            ("fc", ACCENT_AMBER),
-                            ("fr", ACCENT_CYAN),
-                            ("sl", ACCENT_CYAN),
-                            ("sr", ACCENT_CYAN),
-                            ("lfe", ACCENT_CYAN),
-                        ];
-                        for (idx, &(ch, col)) in grid_pads.iter().enumerate() {
-                            let (title, sub, enabled, full_tip) =
-                                tester_pad_cardspec(&self.telemetry, &self.settings, conn_count, ch);
-                            let active = enabled && self.active_test_channel == ch;
-                            cols[idx % 3].vertical(|ui| {
-                                if tester_speaker_pad(
-                                    ui,
-                                    ch,
-                                    &title,
-                                    &sub,
-                                    enabled,
-                                    active,
-                                    col,
-                                    time_s,
-                                    self.device_setup.reduced_motion,
-                                    &full_tip,
-                                ) {
-                                    if active {
-                                        self.active_test_channel = "none".to_string();
-                                        self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                                    } else {
-                                        self.active_test_channel = ch.to_string();
-                                        self.router
-                                            .set_tester(true, ch, self.tester_pan, self.tester_vol);
-                                    }
-                                }
-                                ui.add_space(8.0);
-                            });
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    // Bottom Sweeps, Sync Clap, Stop & Chime Level row inside Room Map
-                    Frame::none()
-                        .fill(BG_CARD_LOW)
-                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                        .inner_margin(Margin::symmetric(12.0, 9.0))
-                        .rounding(Rounding::same(10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let orbit_active = self.active_test_channel == "orbit";
-                                let sync_active = self.active_test_channel == "sync";
-                                ui.add_enabled_ui(conn_count > 0, |ui| {
-                                    if action_button(
-                                        ui,
-                                        Some(VectorIcon::Play),
-                                        "Play Surround Sweep",
-                                        orbit_active,
-                                        ACCENT_CYAN,
-                                        "Sweep chime clockwise around all connected speakers",
-                                    ) {
-                                        if orbit_active {
-                                            self.active_test_channel = "none".to_string();
-                                            self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                                        } else {
-                                            self.active_test_channel = "orbit".to_string();
-                                            self.router.set_tester(true, "orbit", self.tester_pan, self.tester_vol);
-                                        }
-                                    }
-                                    if action_button(
-                                        ui,
-                                        Some(VectorIcon::Test),
-                                        "Sync Clap",
-                                        sync_active,
-                                        ACCENT_AMBER,
-                                        "Play simultaneous sync clap pulse across all active speakers",
-                                    ) {
-                                        if sync_active {
-                                            self.active_test_channel = "none".to_string();
-                                            self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                                        } else {
-                                            self.active_test_channel = "sync".to_string();
-                                            self.router.set_tester(true, "sync", self.tester_pan, self.tester_vol);
-                                        }
-                                    }
-                                });
-                                if action_button(
-                                    ui,
-                                    Some(VectorIcon::Stop),
-                                    "Stop",
-                                    false,
-                                    TEXT_MUTED,
-                                    "Stop active test tone",
-                                ) {
-                                    self.active_test_channel = "none".to_string();
-                                    self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.columns(2, |cols| {
-                                let mut pan = self.tester_pan as f32;
-                                let pan_tip = format!(
-                                    "Sweep smoothly across {} <-> {} <-> {}",
-                                    if self.telemetry.active_external_id.is_empty() {
-                                        "Front L (unassigned)".to_string()
-                                    } else {
-                                        short_device_label(&self.telemetry.external_device_name, "Front L")
-                                    },
-                                    if self.telemetry.active_center_id.is_empty() {
-                                        "Center (unassigned)".to_string()
-                                    } else {
-                                        short_device_label(&self.telemetry.center_device_name, "Center")
-                                    },
-                                    if self.telemetry.active_external_id.is_empty() {
-                                        "Front R (unassigned)".to_string()
-                                    } else {
-                                        short_device_label(&self.telemetry.external_device_name, "Front R")
-                                    },
-                                );
-                                let (mut c1, mut c2) = (false, false);
-                                cols[0].add_enabled_ui(front_or_center_ok, |ui| {
-                                    let (chg, _) = studio_slider(
-                                        ui,
-                                        "tst_pan",
-                                        "Front Pan Sweep",
-                                        &mut pan,
-                                        -1.0..=1.0,
-                                        0.0,
-                                        ACCENT_AMBER,
-                                        &pan_tip,
-                                        |v| {
-                                            if v.abs() < 0.05 {
-                                                "Center".to_string()
-                                            } else if v < 0.0 {
-                                                format!("L {:.0}%", -v * 100.0)
-                                            } else {
-                                                format!("R {:.0}%", v * 100.0)
-                                            }
-                                        },
-                                    );
-                                    c1 = chg;
-                                });
-                                if c1 {
-                                    self.tester_pan = pan as f64;
-                                    self.active_test_channel = "pan".to_string();
-                                    self.router
-                                        .set_tester(true, "pan", self.tester_pan, self.tester_vol);
-                                }
-
-                                let mut vol = (self.tester_vol * 100.0) as f32;
-                                cols[1].add_enabled_ui(conn_count > 0, |ui| {
-                                    let (chg, _) = studio_slider(
-                                        ui,
-                                        "tst_vol",
-                                        "Chime Level",
-                                        &mut vol,
-                                        5.0..=100.0,
-                                        55.0,
-                                        ACCENT_CYAN,
-                                        "Loudness of the isolated test tones",
-                                        |v| format!("{:.0}%", v),
-                                    );
-                                    c2 = chg;
-                                });
-                                if c2 {
-                                    self.tester_vol = (vol / 100.0) as f64;
-                                    if self.active_test_channel != "none" {
-                                        self.router.set_tester(
-                                            true,
-                                            &self.active_test_channel,
-                                            self.tester_pan,
-                                            self.tester_vol,
-                                        );
-                                    }
-                                }
-                            });
-                        });
-                });
+                self.render_room_speaker_test_grid(ui);
             });
 
             ui.add_space(gap);
@@ -3896,6 +3890,580 @@ impl CenterStageApp {
                 self.render_sync_and_calibration_card(ui);
             });
         });
+    }
+
+    fn render_system_audio_monitor_strip(&mut self, ui: &mut Ui) {
+        let cap_id = self.telemetry.active_capture_id.clone();
+        let cap_name = short_device_label(&self.telemetry.capture_device_name, "Windows Default");
+        let ext_id = self.telemetry.active_external_audio_dev_id.clone();
+        let ext_name = short_device_label(&self.telemetry.active_external_audio_dev_name, "");
+        let ext_differs = !ext_id.is_empty() && !cap_id.is_empty() && !ext_id.eq_ignore_ascii_case(&cap_id);
+
+        // Find any configured/active output muted or very quiet (<25%) in Windows
+        let quiet_or_muted: Vec<(String, String)> = self
+            .devices
+            .iter()
+            .filter(|d| d.flow == "render" && d.is_active() && (d.win_muted || d.win_volume_pct < 25))
+            .filter(|d| {
+                d.id.eq_ignore_ascii_case(&self.telemetry.active_external_id)
+                    || d.id.eq_ignore_ascii_case(&self.telemetry.active_center_id)
+                    || d.id.eq_ignore_ascii_case(&self.telemetry.active_rear_id)
+                    || d.id.eq_ignore_ascii_case(&self.telemetry.active_rear_right_id)
+                    || d.id.eq_ignore_ascii_case(&self.telemetry.active_woofer_id)
+            })
+            .map(|d| (d.id.clone(), short_device_label(&d.name, "Speaker")))
+            .collect();
+
+        let (dot_col, msg_text) = if ext_differs {
+            (
+                ACCENT_AMBER,
+                format!(
+                    "System audio detected on \"{ext_name}\" while capture target is \"{cap_name}\" — switch Windows output or test chimes below."
+                ),
+            )
+        } else if !ext_id.is_empty() {
+            (
+                STATUS_SUCCESS,
+                format!(
+                    "Live Windows app audio active on \"{ext_name}\" — test tones pause system forwarding temporarily; click Next: Open Mixer when done."
+                ),
+            )
+        } else if !cap_id.is_empty() {
+            (
+                ACCENT_CYAN,
+                format!(
+                    "System capture ready: \"{cap_name}\" (no other app playing right now — play video/music in Chrome to verify system capture)."
+                ),
+            )
+        } else {
+            (
+                ACCENT_AMBER,
+                "No Windows playback device ready for system capture — check your speakers in Windows Sound.".to_string(),
+            )
+        };
+
+        let border_col = if ext_differs {
+            ACCENT_AMBER.linear_multiply(0.70)
+        } else {
+            BORDER_LINE
+        };
+        Frame::none()
+            .fill(BG_CARD_LOW)
+            .stroke(Stroke::new(1.0_f32, border_col))
+            .inner_margin(Margin::symmetric(14.0, 9.0))
+            .rounding(Rounding::same(10.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.4_f32, dot_col);
+                    ui.label(
+                        RichText::new("Windows System Audio:")
+                            .size(11.6)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(Label::new(RichText::new(msg_text).size(11.4).color(TEXT_MUTED)).wrap());
+                });
+                if ext_differs || !quiet_or_muted.is_empty() || self.active_test_channel != "none" {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ext_differs
+                            && action_button(
+                                ui,
+                                Some(VectorIcon::Refresh),
+                                &format!("Switch Default -> {cap_name}"),
+                                false,
+                                ACCENT_AMBER,
+                                "Align Windows default output so other apps feed CenterStage capture",
+                            )
+                        {
+                            let _ = crate::core_audio::set_default_render_endpoint(&cap_id);
+                            self.devices = self.router.refresh_devices();
+                            self.show_toast(&format!("Switched Windows default output to {cap_name}"), false);
+                        }
+                        if !quiet_or_muted.is_empty()
+                            && action_button(
+                                ui,
+                                Some(VectorIcon::Unmute),
+                                &format!("Unmute / 80% ({})", quiet_or_muted.len()),
+                                false,
+                                ACCENT_CYAN,
+                                "Unmute and raise quiet connected Windows speaker volume to 80% so tones are audible",
+                            )
+                        {
+                            for (id, _) in &quiet_or_muted {
+                                let _ = crate::core_audio::set_render_endpoint_mute(id, false);
+                                let _ = crate::core_audio::set_render_endpoint_volume_pct(id, 80);
+                            }
+                            self.devices = self.router.refresh_devices();
+                            self.show_toast("Unmuted and set active speakers to 80% in Windows", false);
+                        }
+                        if self.active_test_channel != "none"
+                            && action_button(
+                                ui,
+                                Some(VectorIcon::Listen),
+                                "Resume System Audio",
+                                false,
+                                STATUS_SUCCESS,
+                                "Stop test tones and immediately hear live Windows audio across your speakers",
+                            )
+                        {
+                            self.active_test_channel = "none".to_string();
+                            self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                            self.restore_active_tab_mode();
+                        }
+                    });
+                }
+            });
+    }
+
+    fn render_room_speaker_test_grid(&mut self, ui: &mut Ui) {
+        let time_s = ui.input(|i| i.time);
+        let conn_count = connected_physical_count(&self.telemetry, &self.settings);
+        let front_or_center_ok =
+            tester_pad_cardspec(&self.telemetry, &self.settings, conn_count, "fl").2
+                || tester_pad_cardspec(&self.telemetry, &self.settings, conn_count, "fr").2
+                || tester_pad_cardspec(&self.telemetry, &self.settings, conn_count, "fc").2;
+
+        studio_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Room Speaker Map")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Click any active pad to play a chime strictly on that physical speaker")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::none()
+                        .fill(BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::symmetric(9.0, 3.0))
+                        .rounding(Rounding::same(99.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{conn_count} active"))
+                                    .size(10.8)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                });
+            });
+
+            // Live Plain-English Test Guidance strip
+            ui.add_space(8.0);
+            Frame::none()
+                .fill(BG_CARD_LOW)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.active_test_channel != "none" {
+                        ACCENT_CYAN.linear_multiply(0.75)
+                    } else {
+                        BORDER_LINE
+                    },
+                ))
+                .inner_margin(Margin::symmetric(12.0, 6.0))
+                .rounding(Rounding::same(8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let dot_col = if self.active_test_channel != "none" {
+                            ACCENT_CYAN
+                        } else if conn_count > 0 {
+                            STATUS_SUCCESS
+                        } else {
+                            ACCENT_AMBER
+                        };
+                        let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.2_f32, dot_col);
+                        let guide_txt = if self.active_test_channel != "none" {
+                            format!(
+                                "Playing {} test tone across your real connected hardware — click Stop Tone or tap the pad again when done.",
+                                self.active_test_channel.to_uppercase()
+                            )
+                        } else if conn_count == 0 {
+                            "No speakers connected yet — plug in headphones or turn on a speaker in Step 1.".to_string()
+                        } else {
+                            "Active pads highlight when playing; dashed pads are optional or not connected yet.".to_string()
+                        };
+                        ui.add(Label::new(RichText::new(guide_txt).size(11.3).color(TEXT_MUTED)).wrap());
+                    });
+                });
+            ui.add_space(10.0);
+
+            // 3x2 Room Spatial Grid: Row 1 (FL, FC Center, FR), Row 2 (SL Rear L, SR Rear R, LFE Sub)
+            ui.columns(3, |cols| {
+                let grid_pads = [
+                    ("fl", ACCENT_CYAN),
+                    ("fc", ACCENT_AMBER),
+                    ("fr", ACCENT_CYAN),
+                    ("sl", ACCENT_CYAN),
+                    ("sr", ACCENT_CYAN),
+                    ("lfe", ACCENT_CYAN),
+                ];
+                for (idx, &(ch, col)) in grid_pads.iter().enumerate() {
+                    let (title, sub, enabled, full_tip) =
+                        tester_pad_cardspec(&self.telemetry, &self.settings, conn_count, ch);
+                    let active = enabled && self.active_test_channel == ch;
+                    cols[idx % 3].vertical(|ui| {
+                        if tester_speaker_pad(
+                            ui,
+                            ch,
+                            &title,
+                            &sub,
+                            enabled,
+                            active,
+                            col,
+                            time_s as f32,
+                            self.device_setup.reduced_motion,
+                            &full_tip,
+                        ) {
+                            if active {
+                                self.active_test_channel = "none".to_string();
+                                self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                            } else {
+                                self.active_test_channel = ch.to_string();
+                                self.router
+                                    .set_tester(true, ch, self.tester_pan, self.tester_vol);
+                            }
+                        }
+                        ui.add_space(8.0);
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+            // Bottom Sweeps, Sync Clap, Stop & Chime Level row inside Room Map
+            Frame::none()
+                .fill(BG_CARD_LOW)
+                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .rounding(Rounding::same(10.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let orbit_active = self.active_test_channel == "orbit";
+                        let sync_active = self.active_test_channel == "sync";
+                        ui.add_enabled_ui(conn_count > 0, |ui| {
+                            if action_button(
+                                ui,
+                                Some(VectorIcon::Play),
+                                "Play Surround Sweep",
+                                orbit_active,
+                                ACCENT_CYAN,
+                                "Sweep chime clockwise around all connected speakers",
+                            ) {
+                                if orbit_active {
+                                    self.active_test_channel = "none".to_string();
+                                    self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                                } else {
+                                    self.active_test_channel = "orbit".to_string();
+                                    self.router.set_tester(true, "orbit", self.tester_pan, self.tester_vol);
+                                }
+                            }
+                            if action_button(
+                                ui,
+                                Some(VectorIcon::Test),
+                                "Sync Clap",
+                                sync_active,
+                                ACCENT_AMBER,
+                                "Play simultaneous sync clap pulse across all active speakers",
+                            ) {
+                                if sync_active {
+                                    self.active_test_channel = "none".to_string();
+                                    self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                                } else {
+                                    self.active_test_channel = "sync".to_string();
+                                    self.router.set_tester(true, "sync", self.tester_pan, self.tester_vol);
+                                }
+                            }
+                        });
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Stop),
+                            "Stop",
+                            false,
+                            TEXT_MUTED,
+                            "Stop active test tone",
+                        ) {
+                            self.active_test_channel = "none".to_string();
+                            self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.columns(2, |cols| {
+                        let mut pan = self.tester_pan as f32;
+                        let pan_tip = format!(
+                            "Sweep smoothly across {} <-> {} <-> {}",
+                            if self.telemetry.active_external_id.is_empty() {
+                                "Front L (unassigned)".to_string()
+                            } else {
+                                short_device_label(&self.telemetry.external_device_name, "Front L")
+                            },
+                            if self.telemetry.active_center_id.is_empty() {
+                                "Center (unassigned)".to_string()
+                            } else {
+                                short_device_label(&self.telemetry.center_device_name, "Center")
+                            },
+                            if self.telemetry.active_external_id.is_empty() {
+                                "Front R (unassigned)".to_string()
+                            } else {
+                                short_device_label(&self.telemetry.external_device_name, "Front R")
+                            },
+                        );
+                        let (mut c1, mut c2) = (false, false);
+                        cols[0].add_enabled_ui(front_or_center_ok, |ui| {
+                            let (chg, _) = studio_slider(
+                                ui,
+                                "tst_pan",
+                                "Front Pan Sweep",
+                                &mut pan,
+                                -1.0..=1.0,
+                                0.0,
+                                ACCENT_AMBER,
+                                &pan_tip,
+                                |v| {
+                                    if v.abs() < 0.05 {
+                                        "Center".to_string()
+                                    } else if v < 0.0 {
+                                        format!("L {:.0}%", -v * 100.0)
+                                    } else {
+                                        format!("R {:.0}%", v * 100.0)
+                                    }
+                                },
+                            );
+                            c1 = chg;
+                        });
+                        if c1 {
+                            self.tester_pan = pan as f64;
+                            self.active_test_channel = "pan".to_string();
+                            self.router
+                                .set_tester(true, "pan", self.tester_pan, self.tester_vol);
+                        }
+
+                        let mut vol = (self.tester_vol * 100.0) as f32;
+                        cols[1].add_enabled_ui(conn_count > 0, |ui| {
+                            let (chg, _) = studio_slider(
+                                ui,
+                                "tst_vol",
+                                "Chime Level",
+                                &mut vol,
+                                5.0..=100.0,
+                                55.0,
+                                ACCENT_CYAN,
+                                "Loudness of the isolated test tones",
+                                |v| format!("{:.0}%", v),
+                            );
+                            c2 = chg;
+                        });
+                        if c2 {
+                            self.tester_vol = (vol / 100.0) as f64;
+                            if self.active_test_channel != "none" {
+                                self.router.set_tester(
+                                    true,
+                                    &self.active_test_channel,
+                                    self.tester_pan,
+                                    self.tester_vol,
+                                );
+                            }
+                        }
+                    });
+                    self.render_bt_fine_tune_bar(ui);
+                });
+        });
+    }
+
+    fn active_bluetooth_endpoints(&self) -> Vec<(String, String, bool)> {
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        let push_unique = |list: &mut Vec<(String, String, bool)>, id: &str, name: &str, def_id: &str| {
+            if id.is_empty() || list.iter().any(|(x, _, _)| x.eq_ignore_ascii_case(id)) {
+                return;
+            }
+            let is_def = !def_id.is_empty() && id.eq_ignore_ascii_case(def_id);
+            list.push((id.to_string(), short_device_label(name, "Bluetooth"), is_def));
+        };
+        for sp in &self.telemetry.active_speakers {
+            if sp.is_bluetooth {
+                push_unique(&mut out, &sp.device_id, &sp.device_name, &self.telemetry.active_capture_id);
+            }
+        }
+        if out.is_empty() {
+            for d in &self.devices {
+                if d.flow == "render" && d.is_bluetooth && d.is_active() {
+                    let configured = self
+                        .settings
+                        .configured_speakers
+                        .iter()
+                        .any(|p| p.device_id.eq_ignore_ascii_case(&d.id));
+                    if configured {
+                        push_unique(&mut out, &d.id, &d.name, &self.telemetry.active_capture_id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn render_bt_fine_tune_bar(&mut self, ui: &mut Ui) {
+        let bt_devs = self.active_bluetooth_endpoints();
+        if bt_devs.is_empty() {
+            return;
+        }
+        if !bt_devs.iter().any(|(id, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id)) {
+            // When multiple BT devices exist (e.g., X1 Slowest Default + Earbuds), focus the secondary earbuds first
+            self.selected_bt_tune_id = bt_devs
+                .iter()
+                .find(|(_, _, is_def)| !*is_def)
+                .or_else(|| bt_devs.first())
+                .map(|(id, _, _)| id.clone())
+                .unwrap_or_default();
+        }
+        let Some((sel_id, sel_name, sel_is_def)) = bt_devs
+            .iter()
+            .find(|(id, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id))
+            .cloned()
+        else {
+            return;
+        };
+
+        ui.add_space(8.0);
+        Frame::none()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+            .inner_margin(Margin::symmetric(12.0, 9.0))
+            .rounding(Rounding::same(9.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("BT Delay Fine-Tune (Earbuds & Multi-BT)")
+                            .size(11.8)
+                            .strong()
+                            .color(ACCENT_AMBER),
+                    );
+                    if bt_devs.len() >= 2 {
+                        for (id, nm, is_def) in &bt_devs {
+                            let active = id.eq_ignore_ascii_case(&sel_id);
+                            let lbl = if *is_def {
+                                format!("{nm} · Slowest Default")
+                            } else {
+                                nm.clone()
+                            };
+                            if action_button(
+                                ui,
+                                None,
+                                &lbl,
+                                active,
+                                if *is_def { ACCENT_AMBER } else { ACCENT_CYAN },
+                                "Select Bluetooth device offset to fine-tune live",
+                            ) {
+                                self.selected_bt_tune_id = id.clone();
+                            }
+                        }
+                    } else if sel_is_def {
+                        ui.label(
+                            RichText::new(format!("({sel_name} · Slowest Default)"))
+                                .size(10.8)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                });
+
+                let existing_opt = self
+                    .settings
+                    .calibrated_device_offsets_ms
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&sel_id))
+                    .map(|(_, &v)| v);
+                let mut cur_ms = existing_opt.unwrap_or(220.0) as f32;
+                let uncal = existing_opt.is_none();
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((ui.available_width() - 130.0).max(160.0), 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let (chg, _) = studio_slider(
+                                ui,
+                                &format!("bt_tune_{sel_id}"),
+                                &format!("{sel_name} Air Offset"),
+                                &mut cur_ms,
+                                0.0..=420.0,
+                                220.0,
+                                ACCENT_AMBER,
+                                "Play Sync Clap, wear earbuds/sit at listening spot, and slide until all speakers clap together. Slowest BT becomes Windows Default automatically.",
+                                |v| {
+                                    if uncal && (v - 220.0).abs() < 0.1 {
+                                        "Uncalibrated".to_string()
+                                    } else {
+                                        format!("{:.1} ms", v)
+                                    }
+                                },
+                            );
+                            if chg {
+                                let act = CalibratedOverrideAction::SetBtOffsetExact {
+                                    bt_id: sel_id.clone(),
+                                    next_ms: (cur_ms as f64 * 10.0).round() / 10.0,
+                                };
+                                // Uncalibrated BT earbuds adjust immediately live without confirmation;
+                                // locked calibrated offsets unlock cleanly once on edit.
+                                if uncal || !self.settings.test_calibration_locked {
+                                    apply_calibrated_override_action(&mut self.settings, act, false);
+                                    self.commit_settings(false);
+                                } else if self.try_or_confirm_calibrated(
+                                    &format!("{sel_name} Sync Offset"),
+                                    format!("Adjust calibrated offset for {sel_name} to {:.1} ms?", cur_ms),
+                                    act,
+                                ) {
+                                    self.commit_settings(false);
+                                }
+                            }
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let apply_nudge = |app: &mut Self, delta: f64| {
+                            let act = CalibratedOverrideAction::NudgeBtOffset {
+                                bt_id: sel_id.clone(),
+                                delta_ms: delta,
+                            };
+                            if uncal || !app.settings.test_calibration_locked {
+                                apply_calibrated_override_action(&mut app.settings, act, false);
+                                app.commit_settings(true);
+                            } else if app.try_or_confirm_calibrated(
+                                &format!("{sel_name} Sync Offset"),
+                                format!("Adjust {sel_name} sync offset by {delta:+.0} ms?"),
+                                act,
+                            ) {
+                                app.commit_settings(true);
+                            }
+                        };
+                        if action_button(ui, None, "+5", false, ACCENT_CYAN, "Increase BT offset +5 ms") {
+                            apply_nudge(self, 5.0);
+                        }
+                        if action_button(ui, None, "-5", false, ACCENT_AMBER, "Decrease BT offset -5 ms") {
+                            apply_nudge(self, -5.0);
+                        }
+                    });
+                });
+
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Play Sync Clap and slide until speakers clap as one (for earbuds, either wear both/1+X1 and tune live, or hold 1 earbud near the laptop mic during Adaptive Test).")
+                            .size(10.6)
+                            .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            });
     }
 
     fn render_sync_and_calibration_card(&mut self, ui: &mut Ui) {
@@ -3919,16 +4487,33 @@ impl CenterStageApp {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let prev_align = self.settings.auto_sync_enabled;
+                    let mut align_tmp = prev_align;
                     if toggle_switch(
                         ui,
                         "sw_auto_sync_align",
-                        &mut self.settings.auto_sync_enabled,
+                        &mut align_tmp,
                         ACCENT_CYAN,
                         "Automatically align faster wired speakers to match the slowest active speaker",
                     ) {
-                        dirty = true;
+                        if self.try_or_confirm_calibrated(
+                            "Auto-Align Timing",
+                            format!(
+                                "{} automatic wired-to-Bluetooth time alignment?",
+                                if align_tmp { "Enable" } else { "Disable" }
+                            ),
+                            CalibratedOverrideAction::SetAutoAlign(align_tmp),
+                        ) {
+                            dirty = true;
+                        }
                     }
                     ui.label(RichText::new("Auto-Align").size(11.8).color(TEXT_PRIMARY));
+                    if self.settings.test_calibration_locked {
+                        ui.add_space(6.0);
+                        if render_test_locked_pill(ui) {
+                            self.request_unlock_all_calibrated();
+                        }
+                    }
                 });
             });
 
@@ -4066,12 +4651,7 @@ impl CenterStageApp {
                 cur_lat,
                 ACCENT_CYAN,
                 |idx| {
-                    self.settings.latency_mode = match idx {
-                        0 => "ultra".to_string(),
-                        2 => "smooth".to_string(),
-                        _ => "balanced".to_string(),
-                    };
-                    dirty = true;
+                    dirty |= self.select_latency_mode_guarded(idx);
                 },
             );
             ui.add_space(6.0);
@@ -4083,14 +4663,12 @@ impl CenterStageApp {
             ui.add(Label::new(RichText::new(prof_desc).size(11.0).color(TEXT_MUTED)).wrap());
 
             // Ear-Guided SYNC CLAP Alignment Helper when Bluetooth is active
-            let bt_dev_id = if !self.telemetry.active_rear_id.is_empty() {
-                Some(self.telemetry.active_rear_id.clone())
-            } else if !self.telemetry.active_rear_right_id.is_empty() {
-                Some(self.telemetry.active_rear_right_id.clone())
-            } else if !self.telemetry.active_woofer_id.is_empty() {
-                Some(self.telemetry.active_woofer_id.clone())
-            } else {
-                None
+            let bt_dev_id = {
+                let bts = self.active_bluetooth_endpoints();
+                bts.iter()
+                    .find(|(id, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id))
+                    .or_else(|| bts.first())
+                    .map(|(id, _, _)| id.clone())
             };
             if let Some(ref bt_id) = bt_dev_id {
                 let show_ear = !self.dismissed_ear_guide
@@ -4120,12 +4698,28 @@ impl CenterStageApp {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 if action_button(ui, None, "Rear Late (-5 ms)", false, ACCENT_AMBER, "Increase Bluetooth offset by 5 ms if Rear echoes late") {
-                                    self.nudge_calibrated_bt_offset(bt_id, 5.0);
-                                    dirty = true;
+                                    if self.try_or_confirm_calibrated(
+                                        "Bluetooth Sync Offset",
+                                        "Adjust calibrated Bluetooth timing offset by +5.0 ms?".to_string(),
+                                        CalibratedOverrideAction::NudgeBtOffset {
+                                            bt_id: bt_id.clone(),
+                                            delta_ms: 5.0,
+                                        },
+                                    ) {
+                                        dirty = true;
+                                    }
                                 }
                                 if action_button(ui, None, "Rear Early (+5 ms)", false, TEXT_PRIMARY, "Decrease Bluetooth offset by 5 ms if Rear hits early") {
-                                    self.nudge_calibrated_bt_offset(bt_id, -5.0);
-                                    dirty = true;
+                                    if self.try_or_confirm_calibrated(
+                                        "Bluetooth Sync Offset",
+                                        "Adjust calibrated Bluetooth timing offset by -5.0 ms?".to_string(),
+                                        CalibratedOverrideAction::NudgeBtOffset {
+                                            bt_id: bt_id.clone(),
+                                            delta_ms: -5.0,
+                                        },
+                                    ) {
+                                        dirty = true;
+                                    }
                                 }
                                 if action_button(ui, None, "Tight Match", true, ACCENT_CYAN, "Save calibrated Bluetooth offset") {
                                     self.dismissed_ear_guide = true;
@@ -4195,21 +4789,6 @@ impl CenterStageApp {
         }
     }
 
-    fn nudge_calibrated_bt_offset(&mut self, bt_id: &str, delta_ms: f64) {
-        let cur_extra = self
-            .settings
-            .calibrated_device_offsets_ms
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(bt_id))
-            .map(|(_, &v)| v)
-            .unwrap_or(130.0);
-        let next = (cur_extra + delta_ms).clamp(0.0, 420.0);
-        self.settings
-            .calibrated_device_offsets_ms
-            .insert(bt_id.to_string(), next);
-        self.settings.auto_sync_enabled = true;
-    }
-
     fn render_per_channel_timing_rows(&mut self, ui: &mut Ui) -> bool {
         let mut dirty = false;
         let front_auto = (self.telemetry.applied_delay_front_ms - self.settings.external_delay_ms).max(0.0);
@@ -4218,60 +4797,105 @@ impl CenterStageApp {
         let woofer_auto = (self.telemetry.applied_delay_woofer_ms - self.settings.woofer_delay_ms).max(0.0);
 
         if !self.telemetry.active_external_id.is_empty() {
-            dirty |= sync_nudge_row(
+            let prev = self.settings.external_delay_ms;
+            let mut tmp = prev;
+            if sync_nudge_row(
                 ui,
                 "Front L/R",
                 self.telemetry.applied_delay_front_ms,
                 self.telemetry.path_latency_front_ms,
-                &mut self.settings.external_delay_ms,
+                &mut tmp,
                 front_auto,
                 ACCENT_CYAN,
                 self.settings.show_technical_details,
-            );
+            ) && (tmp - prev).abs() > 0.01
+            {
+                dirty |= self.try_or_confirm_calibrated(
+                    "Front L/R Sync Delay",
+                    format!("Change manual delay trim from {:+.1} ms to {:+.1} ms?", prev, tmp),
+                    CalibratedOverrideAction::SetChannelDelayTrim {
+                        channel: DelayTrimChannel::External,
+                        next_ms: tmp,
+                    },
+                );
+            }
             ui.add_space(5.0);
         }
         if !self.telemetry.active_center_id.is_empty() {
-            dirty |= sync_nudge_row(
+            let prev = self.settings.laptop_delay_ms;
+            let mut tmp = prev;
+            if sync_nudge_row(
                 ui,
                 "Center",
                 self.telemetry.applied_delay_center_ms,
                 self.telemetry.path_latency_center_ms,
-                &mut self.settings.laptop_delay_ms,
+                &mut tmp,
                 center_auto,
                 ACCENT_AMBER,
                 self.settings.show_technical_details,
-            );
+            ) && (tmp - prev).abs() > 0.01
+            {
+                dirty |= self.try_or_confirm_calibrated(
+                    "Center Sync Delay",
+                    format!("Change manual delay trim from {:+.1} ms to {:+.1} ms?", prev, tmp),
+                    CalibratedOverrideAction::SetChannelDelayTrim {
+                        channel: DelayTrimChannel::Center,
+                        next_ms: tmp,
+                    },
+                );
+            }
             ui.add_space(5.0);
         }
         if self.settings.enable_rear
             && (!self.telemetry.active_rear_id.is_empty() || !self.telemetry.active_rear_right_id.is_empty())
         {
-            dirty |= sync_nudge_row(
+            let prev = self.settings.rear_delay_ms;
+            let mut tmp = prev;
+            if sync_nudge_row(
                 ui,
                 "Rear",
                 self.telemetry.applied_delay_rear_ms,
                 self.telemetry.path_latency_rear_ms.max(self.telemetry.path_latency_rear_right_ms),
-                &mut self.settings.rear_delay_ms,
+                &mut tmp,
                 rear_auto,
                 ACCENT_CYAN,
                 self.settings.show_technical_details,
-            );
-            if !self.telemetry.active_rear_right_id.is_empty() {
-                self.settings.rear_right_delay_ms = self.settings.rear_delay_ms;
+            ) && (tmp - prev).abs() > 0.01
+            {
+                dirty |= self.try_or_confirm_calibrated(
+                    "Rear Sync Delay",
+                    format!("Change manual delay trim from {:+.1} ms to {:+.1} ms?", prev, tmp),
+                    CalibratedOverrideAction::SetChannelDelayTrim {
+                        channel: DelayTrimChannel::Rear,
+                        next_ms: tmp,
+                    },
+                );
             }
             ui.add_space(5.0);
         }
         if self.settings.enable_woofer && !self.telemetry.active_woofer_id.is_empty() {
-            dirty |= sync_nudge_row(
+            let prev = self.settings.woofer_delay_ms;
+            let mut tmp = prev;
+            if sync_nudge_row(
                 ui,
                 "Subwoofer",
                 self.telemetry.applied_delay_woofer_ms,
                 self.telemetry.path_latency_woofer_ms,
-                &mut self.settings.woofer_delay_ms,
+                &mut tmp,
                 woofer_auto,
                 ACCENT_CYAN,
                 self.settings.show_technical_details,
-            );
+            ) && (tmp - prev).abs() > 0.01
+            {
+                dirty |= self.try_or_confirm_calibrated(
+                    "Subwoofer Sync Delay",
+                    format!("Change manual delay trim from {:+.1} ms to {:+.1} ms?", prev, tmp),
+                    CalibratedOverrideAction::SetChannelDelayTrim {
+                        channel: DelayTrimChannel::Woofer,
+                        next_ms: tmp,
+                    },
+                );
+            }
         }
         let extra_spks = extra_active_speakers(&self.telemetry);
         for sp in extra_spks {
@@ -4425,11 +5049,62 @@ impl CenterStageApp {
             });
     }
 
-    fn render_pending_action_card(&mut self, ui: &mut Ui) {
+    fn select_latency_mode_guarded(&mut self, idx: usize) -> bool {
+        let cur_idx = match self.settings.latency_mode.as_str() {
+            "low" | "ultra" => 0,
+            "smooth" | "safe" => 2,
+            _ => 1,
+        };
+        if idx == cur_idx {
+            return false;
+        }
+        let next = match idx {
+            0 => "ultra",
+            2 => "smooth",
+            _ => "balanced",
+        };
+        self.try_or_confirm_calibrated(
+            "Sync Buffer Preset",
+            format!(
+                "Change buffer preset from {} to {}?",
+                latency_mode_name(&self.settings.latency_mode),
+                latency_mode_name(next)
+            ),
+            CalibratedOverrideAction::SetLatencyMode(next.to_string()),
+        )
+    }
+
+    fn request_unlock_all_calibrated(&mut self) {
+        self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+            setting_label: "Calibrated 30s Test Settings".to_string(),
+            change_desc: "Unlock calibrated Sync, Routing, Delays, and Subwoofer settings for manual editing?".to_string(),
+            action: CalibratedOverrideAction::UnlockOnly,
+        });
+    }
+
+    fn try_or_confirm_calibrated(
+        &mut self,
+        setting_label: &str,
+        change_desc: String,
+        action: CalibratedOverrideAction,
+    ) -> bool {
+        if !self.settings.test_calibration_locked {
+            apply_calibrated_override_action(&mut self.settings, action, false);
+            return true;
+        }
+        self.pending_action = Some(PendingReviewAction::OverrideCalibratedSetting {
+            setting_label: setting_label.to_string(),
+            change_desc,
+            action,
+        });
+        false
+    }
+
+    fn render_pending_action_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_action.clone() else {
             return;
         };
-        let (title, summary, approve_lbl, accent) = match &pending {
+        let (title, summary, sub_detail, approve_lbl, cancel_lbl, accent, is_lock_warn) = match &pending {
             PendingReviewAction::SwapFrontCenter => (
                 "Confirm Speaker Role Swap",
                 format!(
@@ -4437,122 +5112,177 @@ impl CenterStageApp {
                     short_device_label(&self.telemetry.external_device_name, "Front L/R"),
                     short_device_label(&self.telemetry.center_device_name, "Center"),
                 ),
+                None,
                 "Approve Swap",
+                "Cancel",
                 ACCENT_CYAN,
+                false,
             ),
-            PendingReviewAction::ApplyRoutingPreset(preset) => {
-                let name = match preset {
-                    RoutingPresetChoice::Strict51 => "Strict 5.1 Split",
-                    RoutingPresetChoice::MirrorAll => "Mirror All",
-                    RoutingPresetChoice::FrontOnly => "Front L/R Only",
-                    RoutingPresetChoice::SwapLR => "Swap Front L <-> R",
-                };
-                (
-                    "Confirm Channel Routing Change",
-                    format!("Apply \"{name}\" speaker routing across your connected outputs?"),
-                    "Approve",
-                    ACCENT_AMBER,
-                )
-            }
+            PendingReviewAction::ApplyRoutingPreset(preset) => (
+                "Confirm Channel Routing Change",
+                format!(
+                    "Apply \"{}\" speaker routing across your connected outputs?",
+                    preset.label()
+                ),
+                None,
+                "Approve",
+                "Cancel",
+                ACCENT_AMBER,
+                false,
+            ),
+            PendingReviewAction::OverrideCalibratedSetting {
+                setting_label,
+                change_desc,
+                ..
+            } => (
+                "Calibrated Setting Locked",
+                format!(
+                    "If you change {setting_label}, it may affect your sound sync, channel separation, or listening experience."
+                ),
+                Some(format!(
+                    "Locked by 30s Test calibration  ·  Requested: {change_desc}"
+                )),
+                "Change Anyway",
+                "Keep Tested Value",
+                ACCENT_AMBER,
+                true,
+            ),
             PendingReviewAction::ResetDefaults => (
                 "Confirm Reset to Defaults",
                 "Restore speaker volumes, clarity EQ, sync delays (0.0 ms), and routing matrix to clean factory defaults?".to_string(),
+                None,
                 "Approve Reset",
+                "Cancel",
                 STATUS_RED,
+                false,
             ),
         };
 
-        Frame::none()
-            .fill(Color32::from_rgb(26, 22, 18))
-            .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.85)))
-            .inner_margin(Margin::symmetric(14.0, 10.0))
-            .rounding(Rounding::same(10.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    paint_icon(ui, VectorIcon::Info, Vec2::new(16.0, 16.0), accent);
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(title).size(13.0).strong().color(TEXT_PRIMARY));
-                        ui.add(Label::new(RichText::new(summary).size(11.5).color(TEXT_MUTED)).wrap());
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(ui, None, "Cancel", false, TEXT_MUTED, "Cancel without making changes") {
-                            self.pending_action = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(Id::new("pending_review_scrim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(165));
+                if resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.pending_action = None;
+                }
+            });
+
+        egui::Area::new(Id::new("pending_review_modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgb(24, 20, 17))
+                    .stroke(Stroke::new(1.5_f32, accent.linear_multiply(0.88)))
+                    .inner_margin(Margin::same(22.0))
+                    .rounding(Rounding::same(14.0))
+                    .shadow(Shadow {
+                        offset: [0.0, 10.0].into(),
+                        blur: 28.0,
+                        spread: 2.0,
+                        color: Color32::from_black_alpha(170),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(470.0_f32.min((screen.width() - 40.0).max(280.0)));
+                        ui.horizontal(|ui| {
+                            paint_icon(
+                                ui,
+                                if is_lock_warn || matches!(pending, PendingReviewAction::ResetDefaults) {
+                                    VectorIcon::Warning
+                                } else {
+                                    VectorIcon::Info
+                                },
+                                Vec2::new(20.0, 20.0),
+                                accent,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(title).size(15.5).strong().color(TEXT_PRIMARY));
+                        });
+                        ui.add_space(10.0);
+                        ui.add(Label::new(RichText::new(summary).size(13.0).color(TEXT_PRIMARY)).wrap());
+                        if let Some(detail) = sub_detail {
+                            ui.add_space(10.0);
+                            Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                .rounding(Rounding::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(Label::new(RichText::new(detail).size(11.6).color(TEXT_MUTED)).wrap());
+                                });
                         }
-                        let adjust_lbl = match pending {
-                            PendingReviewAction::ApplyRoutingPreset(_) => "Edit / Adjust",
-                            _ => "Edit / Adjust",
-                        };
-                        if action_button(
-                            ui,
-                            None,
-                            adjust_lbl,
-                            false,
-                            TEXT_PRIMARY,
-                            "Open Speakers & Sync to adjust device roles manually",
-                        ) {
-                            self.pending_action = None;
-                            self.show_advanced = true;
-                            self.switch_tab(NavTab::SpeakersSync, ui.ctx());
-                        }
-                        if primary_button(ui, None, approve_lbl, accent) {
-                            self.pending_action = None;
-                            match pending {
-                                PendingReviewAction::SwapFrontCenter => {
-                                    std::mem::swap(
-                                        &mut self.settings.external_device_id,
-                                        &mut self.settings.center_device_id,
-                                    );
-                                    self.commit_settings(true);
-                                    self.show_toast("Swapped Front and Center speaker roles", false);
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            if !is_lock_warn {
+                                if action_button(
+                                    ui,
+                                    None,
+                                    "Edit / Adjust",
+                                    false,
+                                    TEXT_MUTED,
+                                    "Open Speakers & Sync to adjust device roles manually",
+                                ) {
+                                    self.pending_action = None;
+                                    self.show_advanced = true;
+                                    self.switch_tab(NavTab::SpeakersSync, ctx);
                                 }
-                                PendingReviewAction::ApplyRoutingPreset(choice) => {
-                                    match choice {
-                                        RoutingPresetChoice::Strict51 => {
-                                            self.settings.matrix = crate::models::RoutingMatrix::strict_theater_51();
-                                            self.settings.center_bleed_ext = 0.0;
-                                            self.settings.rear_ambient_mix = 0.0;
-                                            self.show_toast("Applied Strict 5.1 Split routing", false);
+                            } else {
+                                ui.label(
+                                    RichText::new("Run 30s Test anytime to re-calibrate & lock.")
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_button(ui, None, approve_lbl, accent) {
+                                    self.pending_action = None;
+                                    match pending {
+                                        PendingReviewAction::SwapFrontCenter => {
+                                            std::mem::swap(
+                                                &mut self.settings.external_device_id,
+                                                &mut self.settings.center_device_id,
+                                            );
+                                            self.commit_settings(true);
+                                            self.show_toast("Swapped Front and Center speaker roles", false);
                                         }
-                                        RoutingPresetChoice::MirrorAll => {
-                                            let mat = &mut self.settings.matrix;
-                                            mat.ext_left = ChannelMix { fl: 1.0, fc: 0.7, lfe: 0.45, sl: 0.7, bl: 0.6, ..Default::default() };
-                                            mat.ext_right = ChannelMix { fr: 1.0, fc: 0.7, lfe: 0.45, sr: 0.7, br: 0.6, ..Default::default() };
-                                            mat.lap_left = ChannelMix { fl: 1.0, fc: 0.7, lfe: 0.25, sl: 0.7, bl: 0.6, ..Default::default() };
-                                            mat.lap_right = ChannelMix { fr: 1.0, fc: 0.7, lfe: 0.25, sr: 0.7, br: 0.6, ..Default::default() };
-                                            self.show_toast("Applied Mirror All routing", false);
+                                        PendingReviewAction::ApplyRoutingPreset(choice) => {
+                                            apply_routing_preset_to_settings(&mut self.settings, choice);
+                                            self.show_toast(format!("Applied {} routing", choice.label()), false);
+                                            self.commit_settings(true);
                                         }
-                                        RoutingPresetChoice::FrontOnly => {
-                                            let mat = &mut self.settings.matrix;
-                                            mat.ext_left = ChannelMix { fl: 1.0, fc: 0.7, lfe: 0.5, sl: 0.7, bl: 0.6, ..Default::default() };
-                                            mat.ext_right = ChannelMix { fr: 1.0, fc: 0.7, lfe: 0.5, sr: 0.7, br: 0.6, ..Default::default() };
-                                            mat.lap_left = ChannelMix::default();
-                                            mat.lap_right = ChannelMix::default();
-                                            self.show_toast("Applied Front L/R Only routing", false);
+                                        PendingReviewAction::OverrideCalibratedSetting {
+                                            setting_label,
+                                            action,
+                                            ..
+                                        } => {
+                                            apply_calibrated_override_action(&mut self.settings, action, true);
+                                            self.commit_settings(true);
+                                            self.show_toast(
+                                                format!("Unlocked & updated {setting_label} — run 30s Test anytime to re-lock"),
+                                                false,
+                                            );
                                         }
-                                        RoutingPresetChoice::SwapLR => {
-                                            let tmp = self.settings.matrix.ext_left.clone();
-                                            self.settings.matrix.ext_left = self.settings.matrix.ext_right.clone();
-                                            self.settings.matrix.ext_right = tmp;
-                                            self.show_toast("Swapped Front Left <-> Right routing", false);
+                                        PendingReviewAction::ResetDefaults => {
+                                            self.settings = self.store.reset_defaults();
+                                            self.router.update_settings(self.settings.clone());
+                                            self.save_dirty_at = None;
+                                            self.save_status = "All changes saved".to_string();
+                                            self.show_toast("Restored clean defaults (0.0 ms delays)", false);
                                         }
                                     }
-                                    self.commit_settings(true);
                                 }
-                                PendingReviewAction::ResetDefaults => {
-                                    self.settings = self.store.reset_defaults();
-                                    self.router.update_settings(self.settings.clone());
-                                    self.save_dirty_at = None;
-                                    self.save_status = "All changes saved".to_string();
-                                    self.show_toast("Restored clean defaults (0.0 ms delays)", false);
+                                ui.add_space(8.0);
+                                if action_button(ui, None, cancel_lbl, false, TEXT_PRIMARY, "Keep current setting unchanged") {
+                                    self.pending_action = None;
                                 }
-                            }
-                        }
+                            });
+                        });
                     });
-                });
             });
-        ui.add_space(10.0);
     }
 
     fn render_welcome_onboarding_screen(&mut self, ctx: &egui::Context) {
@@ -4566,11 +5296,14 @@ impl CenterStageApp {
         };
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(24.0, 18.0)))
+            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(28.0, 18.0)))
             .show(ctx, |ui| {
+                let r = ui.max_rect();
+                paint_ambient_silk_waves(ui.painter_at(r), r, true);
+                paint_ambient_silk_waves(ui.painter_at(r), r, false);
                 let avail = ui.available_size();
-                let container_w = avail.x.min(960.0).max(320.0);
-                let top_pad = ((avail.y - 360.0) * 0.42).max(12.0);
+                let container_w = avail.x.min(1060.0).max(360.0);
+                let top_pad = ((avail.y - 525.0) * 0.36).max(6.0);
                 ui.horizontal(|ui| {
                     let side_pad = ((avail.x - container_w) * 0.5).max(0.0);
                     if side_pad > 0.0 {
@@ -4582,11 +5315,521 @@ impl CenterStageApp {
                         |ui| {
                             ui.add_space(top_pad + y_slide);
                             ui.multiply_opacity(alpha);
-                            self.render_starter_cards_panel(ui, true);
+                            self.render_first_time_instruction_card(ui);
                         },
                     );
                 });
             });
+    }
+
+    fn render_first_time_instruction_card(&mut self, ui: &mut Ui) {
+        let conn_count = connected_physical_count(&self.telemetry, &self.settings);
+        let render_cnt = self.devices.iter().filter(|d| d.flow == "render").count();
+        let avail_w = ui.available_width().max(360.0);
+
+        // 1. Centered Top Stepper Bar: [01] Choose Speakers -- [02] Adaptive Test & Sync -- [03] Open Mixer
+        let (step_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 42.0), Sense::hover());
+        {
+            let p = ui.painter();
+            let steps = [
+                ("01", "Choose Speakers", true),
+                ("02", "Adaptive Test & Sync", false),
+                ("03", "Open Mixer", false),
+            ];
+            let badge_w = 26.0_f32;
+            let badge_h = 20.0_f32;
+            let badge_gap = 8.0_f32;
+            let conn_gap = 12.0_f32;
+            let conn_w = 36.0_f32;
+
+            let mut item_widths = [0.0_f32; 3];
+            let mut total_w = 0.0_f32;
+            let mut galleys = Vec::with_capacity(3);
+            for (i, &(num, lbl, active)) in steps.iter().enumerate() {
+                let _ = num;
+                let col = if active { TEXT_PRIMARY } else { TEXT_DIM };
+                let g = p.layout_no_wrap(lbl.to_string(), FontId::proportional(12.2), col);
+                item_widths[i] = badge_w + badge_gap + g.size().x;
+                total_w += item_widths[i];
+                if i < 2 {
+                    total_w += conn_gap * 2.0 + conn_w;
+                }
+                galleys.push(g);
+            }
+
+            let mut cx = step_rect.center().x - total_w * 0.5;
+            let row_y = step_rect.center().y - 4.0;
+            let sep_y = step_rect.bottom();
+
+            // Full-width base divider hairline at bottom of stepper row
+            p.line_segment(
+                [Pos2::new(step_rect.left(), sep_y), Pos2::new(step_rect.right(), sep_y)],
+                Stroke::new(1.0_f32, BORDER_LINE.linear_multiply(0.75)),
+            );
+
+            for (i, (num, _, active)) in steps.iter().enumerate() {
+                let pill_bg = if *active { ACCENT_AMBER } else { BG_CONTROL };
+                let pill_fg = if *active { ON_PRIMARY } else { TEXT_MUTED };
+                let badge_r = Rect::from_min_size(
+                    Pos2::new(cx, row_y - badge_h * 0.5),
+                    Vec2::new(badge_w, badge_h),
+                );
+                p.rect_filled(badge_r, Rounding::same(5.0), pill_bg);
+                p.rect_stroke(
+                    badge_r,
+                    Rounding::same(5.0),
+                    Stroke::new(1.0_f32, if *active { ACCENT_AMBER } else { BORDER_LINE }),
+                );
+                p.text(
+                    badge_r.center(),
+                    Align2::CENTER_CENTER,
+                    *num,
+                    FontId::proportional(10.8),
+                    pill_fg,
+                );
+
+                let lbl_x = badge_r.right() + badge_gap;
+                let g = galleys[i].clone();
+                let lbl_y = row_y - g.size().y * 0.5;
+                let item_right = lbl_x + g.size().x;
+                p.galley(
+                    Pos2::new(lbl_x, lbl_y),
+                    g,
+                    if *active { TEXT_PRIMARY } else { TEXT_DIM },
+                );
+
+                if *active {
+                    // Active gold underline sits cleanly flush on the bottom separator line
+                    p.line_segment(
+                        [Pos2::new(cx - 4.0, sep_y), Pos2::new(item_right + 6.0, sep_y)],
+                        Stroke::new(2.5_f32, ACCENT_AMBER),
+                    );
+                }
+
+                cx = item_right;
+                if i < 2 {
+                    let l_start = cx + conn_gap;
+                    let l_end = l_start + conn_w;
+                    p.line_segment(
+                        [Pos2::new(l_start, row_y), Pos2::new(l_end, row_y)],
+                        Stroke::new(1.0_f32, BORDER_LINE),
+                    );
+                    cx = l_end + conn_gap;
+                }
+            }
+        }
+        ui.add_space(20.0);
+
+        // 2. Hero Header: Local Brand Tile + Title & Live Speaker Count
+        ui.horizontal(|ui| {
+            let t_now = ui.ctx().input(|i| i.time) as f32;
+            crate::brand_icon::paint_studio_brand_mark(
+                ui,
+                "onboard_instr_logo",
+                Vec2::new(50.0, 50.0),
+                false,
+                t_now,
+                self.device_setup.reduced_motion,
+            );
+            ui.add_space(14.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    RichText::new("Welcome to CenterStage Audio")
+                        .size(22.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                let sub = if conn_count > 0 {
+                    format!(
+                        "Detected {} active speaker output{} on your PC. Follow these 3 quick steps to calibrate and unlock the Mixer:",
+                        conn_count,
+                        if conn_count == 1 { "" } else { "s" }
+                    )
+                } else if render_cnt > 0 {
+                    format!(
+                        "Found {} Windows audio device{}. Follow these 3 quick steps to set up and test your speakers:",
+                        render_cnt,
+                        if render_cnt == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Plug in wired headphones, turn on Bluetooth speakers, or continue to choose your laptop speakers:".to_string()
+                };
+                ui.add(Label::new(RichText::new(sub).size(12.8).color(TEXT_MUTED)).wrap());
+            });
+        });
+
+        ui.add_space(24.0);
+
+        // 3. Three Vertical Cards with Centered Custom Illustrations + Arrow Connectors
+        let gap_w = 26.0_f32;
+        let card_w = ((avail_w - gap_w * 2.0) / 3.0).max(190.0);
+        let card_h = 286.0_f32;
+        let step_cards = [
+            (
+                1u8,
+                "STEP 1",
+                "Choose Speakers & Layout",
+                "Pick Combine All (Mono), Stereo (L/R), 5.1, or 7.1 and assign your laptop, wired, Bluetooth, and subwoofer speakers.",
+            ),
+            (
+                2u8,
+                "STEP 2",
+                "Adaptive Test & Sync",
+                "Tests each active channel and locks Bluetooth timing within ±2 ms (finishes quickly on 2 speakers or takes up to ~45s for 5.1/7.1 multi-BT).",
+            ),
+            (
+                3u8,
+                "STEP 3",
+                "Click Next: Open Mixer",
+                "When testing completes, click Next: Open Mixer -> to reveal the live stage Mixer, Cinema 5.1 surround player, Dialogue EQ, and Settings.",
+            ),
+        ];
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (idx, &(kind, badge, title, desc)) in step_cards.iter().enumerate() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, card_h),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        Frame::none()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                            .inner_margin(Margin::symmetric(20.0, 22.0))
+                            .rounding(Rounding::same(13.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(card_w - 42.0);
+                                ui.set_min_height(card_h - 46.0);
+                                ui.vertical_centered(|ui| {
+                                    // Centered Amber STEP Pill
+                                    Frame::none()
+                                        .fill(ACCENT_AMBER)
+                                        .inner_margin(Margin::symmetric(10.0, 3.0))
+                                        .rounding(Rounding::same(5.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(ON_PRIMARY),
+                                            );
+                                        });
+                                    ui.add_space(18.0);
+
+                                    // Crisp Vector Artwork Canvas matching Reference Image 1
+                                    let (art_r, _) = ui.allocate_exact_size(Vec2::new(92.0, 74.0), Sense::hover());
+                                    paint_instruction_step_artwork(ui.painter(), art_r, kind);
+
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(15.2)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(8.0);
+                                    let desc_w = (card_w - 44.0).max(120.0);
+                                    let galley = ui.painter().layout(
+                                        desc.to_string(),
+                                        FontId::proportional(11.6),
+                                        TEXT_MUTED,
+                                        desc_w,
+                                    );
+                                    let (g_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(desc_w, galley.size().y.max(44.0)),
+                                        Sense::hover(),
+                                    );
+                                    let gx = g_rect.center().x - galley.size().x * 0.5;
+                                    ui.painter().galley(Pos2::new(gx.max(g_rect.left()), g_rect.top()), galley, TEXT_MUTED);
+                                });
+                            });
+                    },
+                );
+                if idx < 2 {
+                    let (ar, _) = ui.allocate_exact_size(Vec2::new(gap_w, card_h), Sense::hover());
+                    let ac = ar.center();
+                    let p = ui.painter();
+                    let arrow_col = TEXT_MUTED.linear_multiply(0.75);
+                    p.line_segment(
+                        [Pos2::new(ac.x - 6.0, ac.y), Pos2::new(ac.x + 5.0, ac.y)],
+                        Stroke::new(1.4_f32, arrow_col),
+                    );
+                    p.line_segment(
+                        [Pos2::new(ac.x + 1.5, ac.y - 4.0), Pos2::new(ac.x + 5.5, ac.y)],
+                        Stroke::new(1.4_f32, arrow_col),
+                    );
+                    p.line_segment(
+                        [Pos2::new(ac.x + 1.5, ac.y + 4.0), Pos2::new(ac.x + 5.5, ac.y)],
+                        Stroke::new(1.4_f32, arrow_col),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(26.0);
+        let (sep2, _) = ui.allocate_exact_size(Vec2::new(avail_w, 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(sep2.left(), sep2.center().y), Pos2::new(sep2.right(), sep2.center().y)],
+            Stroke::new(1.0_f32, BORDER_LINE.linear_multiply(0.6)),
+        );
+        ui.add_space(16.0);
+
+        // 4. Clean Airy Footer Row: Info Note Left + Skip & Warm Gold CTA Right
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            draw_vector_icon(ui.painter(), VectorIcon::Info, ir, TEXT_MUTED);
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new("Zero Windows drivers required for normal mode. Everything saves automatically.")
+                        .size(11.8)
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let ctx = ui.ctx().clone();
+                let go_btn = egui::Button::new(
+                    RichText::new("Continue: Choose Speakers ->")
+                        .size(12.6)
+                        .strong()
+                        .color(ON_PRIMARY),
+                )
+                .fill(ACCENT_AMBER)
+                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                .rounding(Rounding::same(9.0))
+                .min_size(Vec2::new(0.0, 36.0));
+                if ui.add(go_btn).clicked() {
+                    self.show_welcome_onboarding = false;
+                    self.settings.seen_instruction_screen = true;
+                    self.commit_settings(true);
+                    self.devices = self.router.refresh_devices();
+                    self.profile_picker.open(&self.settings, &self.devices);
+                }
+
+                let skip_btn = egui::Button::new(
+                    RichText::new("Skip to Mixer")
+                        .size(12.4)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .fill(BG_CONTROL)
+                .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                .rounding(Rounding::same(9.0))
+                .min_size(Vec2::new(0.0, 36.0));
+                if ui.add(skip_btn).clicked() {
+                    self.show_welcome_onboarding = false;
+                    self.profile_picker.visible = false;
+                    self.settings.seen_instruction_screen = true;
+                    self.settings.device_configured = true;
+                    self.commit_settings(true);
+                    self.main_transition_start = Some(Instant::now());
+                    self.switch_tab(NavTab::Listen, &ctx);
+                }
+            });
+        });
+    }
+
+    fn render_focused_test_header(&mut self, ui: &mut Ui) {
+        let bar_rect = ui.max_rect();
+        paint_ambient_silk_waves(ui.painter_at(bar_rect), bar_rect, false);
+
+        ui.horizontal(|ui| {
+            let active_sig = self.telemetry.running && self.telemetry.signal_detected;
+            let t_now = ui.ctx().input(|i| i.time) as f32;
+            crate::brand_icon::paint_studio_brand_mark(
+                ui,
+                "focused_test_hdr_logo",
+                Vec2::new(26.0, 26.0),
+                active_sig,
+                t_now,
+                self.device_setup.reduced_motion,
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("CenterStage Audio")
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            Frame::none()
+                .fill(BG_CARD_LOW)
+                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.60)))
+                .inner_margin(Margin::symmetric(10.0, 4.0))
+                .rounding(Rounding::same(99.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if self.test30_status.running {
+                            "Testing & Auto-Sync In Progress"
+                        } else {
+                            "Speaker Test Results"
+                        })
+                        .size(11.3)
+                        .strong()
+                        .color(ACCENT_AMBER),
+                    );
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mute_icon = if self.master_mute {
+                    VectorIcon::Mute
+                } else {
+                    VectorIcon::Unmute
+                };
+                if danger_toggle_button(
+                    ui,
+                    mute_icon,
+                    if self.master_mute { "Unmute All" } else { "Mute All" },
+                    self.master_mute,
+                    "Mute or unmute all speakers",
+                ) {
+                    self.router.set_master_mute(!self.master_mute);
+                }
+
+                let mut m_pct = (self.settings.master_volume.clamp(0.0, 1.0) * 100.0) as f32;
+                let (kv_chg, kv_stop) = master_volume_knob(ui, &mut m_pct, self.master_mute);
+                if kv_chg {
+                    self.settings.master_volume = (m_pct / 100.0) as f64;
+                    self.commit_settings(false);
+                }
+                if kv_stop {
+                    self.commit_settings(true);
+                }
+
+                let conn_count = connected_physical_count(&self.telemetry, &self.settings);
+                Frame::none()
+                    .fill(BG_CARD_LOW)
+                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                    .inner_margin(Margin::symmetric(11.0, 5.0))
+                    .rounding(Rounding::same(99.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{conn_count} active"))
+                                    .size(11.5)
+                                    .family(FontFamily::Monospace)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                3.8_f32,
+                                if conn_count > 0 { STATUS_SUCCESS } else { TEXT_DIM },
+                            );
+                        });
+                    });
+            });
+        });
+    }
+
+    fn render_focused_testing_view(&mut self, ui: &mut Ui) {
+        let avail_w = ui.available_width();
+        let container_w = avail_w.min(1040.0).max(360.0);
+        let side_pad = ((avail_w - container_w) * 0.5).max(0.0);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if side_pad > 0.0 {
+                ui.add_space(side_pad);
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(container_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(container_w);
+                    if !self.test30_status.running {
+                        self.render_system_audio_monitor_strip(ui);
+                        ui.add_space(10.0);
+                    }
+                    self.render_30s_test_card(ui);
+
+                    // Show Quick Speaker Pads & "Next: Open Mixer ->" when 30s Test is idle/done (hidden while testing runs)
+                    if !self.test30_status.running {
+                        ui.add_space(10.0);
+                        self.render_room_speaker_test_grid(ui);
+                        ui.add_space(12.0);
+                        let msg = if self.test30_status.completed {
+                            "Testing finished! Click Next: Open Mixer to reveal all mixer, Cinema 5.1, EQ, and Settings controls."
+                        } else if self.test30_status.cancelled {
+                            "Test stopped. Re-run the test or click Next: Open Mixer to reveal all controls."
+                        } else {
+                            "Run the Adaptive Test above (or tune BT offsets live with Sync Clap) then click Next: Open Mixer."
+                        };
+                        Frame::none()
+                            .fill(BG_CARD_LOW)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.test30_status.completed {
+                                    STATUS_SUCCESS.linear_multiply(0.55)
+                                } else {
+                                    BORDER_LINE
+                                },
+                            ))
+                            .inner_margin(Margin::symmetric(16.0, 12.0))
+                            .rounding(Rounding::same(11.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(msg)
+                                                .size(12.2)
+                                                .color(if self.test30_status.completed {
+                                                    STATUS_SUCCESS
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if primary_button(
+                                            ui,
+                                            Some(VectorIcon::Listen),
+                                            "Next: Open Mixer ->",
+                                            ACCENT_CYAN,
+                                        ) {
+                                            self.focused_test_flow = false;
+                                            self.switch_tab(NavTab::Listen, ui.ctx());
+                                        }
+                                        if action_button(
+                                            ui,
+                                            Some(VectorIcon::Refresh),
+                                            "Run Test Again",
+                                            false,
+                                            ACCENT_AMBER,
+                                            "Run another 30-second frequency & latency sweep",
+                                        ) {
+                                            self.focused_test_flow = true;
+                                            self.active_test_channel = "none".to_string();
+                                            self.router.set_tester(false, "none", 0.0, self.tester_vol);
+                                            self.router.start_30s_test();
+                                            self.test30_status = self.router.get_30s_test_status();
+                                        }
+                                        if action_button(
+                                            ui,
+                                            Some(VectorIcon::Speakers),
+                                            "<- Choose Speakers",
+                                            false,
+                                            TEXT_MUTED,
+                                            "Go back and change speaker profile or channel layout",
+                                        ) {
+                                            self.focused_test_flow = false;
+                                            self.devices = self.router.refresh_devices();
+                                            self.profile_picker.open(&self.settings, &self.devices);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                },
+            );
+        });
     }
 
     fn render_starter_cards_panel(&mut self, ui: &mut Ui, is_full_onboarding: bool) {
@@ -4865,6 +6108,7 @@ impl eframe::App for CenterStageApp {
                     self.router.set_solo_device_test(false, "", SpeakerRole::FrontLR, 0.0);
                     self.router.set_tester(false, "none", 0.0, self.tester_vol);
                     self.settings.device_configured = true;
+                    self.settings.seen_instruction_screen = true;
                     self.show_welcome_onboarding = false;
                     self.settings.laptop_manufacturer =
                         self.device_setup.laptop.manufacturer.clone();
@@ -4996,23 +6240,29 @@ impl eframe::App for CenterStageApp {
                         }
                     }
 
+                    let rec_preset = recommended_routing_preset_for_setup(&self.settings);
+                    apply_routing_preset_to_settings(&mut self.settings, rec_preset);
+                    self.settings.test_calibration_locked = false;
+                    self.settings.test_calibrated_summary.clear();
+
                     self.commit_settings(true);
                     self.device_setup.visible = false;
                     self.device_setup.allow_cancel = true;
-                    if self.return_to_profile_picker {
+                    if want_test_tab {
+                        self.return_to_profile_picker = false;
+                        self.main_transition_start = Some(Instant::now());
+                        self.focused_test_flow = true;
+                        self.switch_tab(NavTab::TestSync, ctx);
+                        self.show_toast("Speaker setup saved — ready to test & sync", false);
+                    } else if self.return_to_profile_picker {
                         self.return_to_profile_picker = false;
                         self.devices = self.router.refresh_devices();
                         self.profile_picker.open(&self.settings, &self.devices);
                         self.show_toast("Devices updated — pick your speaker profile", false);
                     } else {
                         self.main_transition_start = Some(Instant::now());
-                        if want_test_tab {
-                            self.switch_tab(NavTab::TestSync, ctx);
-                            self.show_toast("Speaker setup saved — ready to test & sync", false);
-                        } else {
-                            self.restore_active_tab_mode();
-                            self.show_toast("Device configuration saved", false);
-                        }
+                        self.restore_active_tab_mode();
+                        self.show_toast("Device configuration saved", false);
                     }
                 }
                 SetupAction::CancelReconfigure => {
@@ -5060,6 +6310,40 @@ impl eframe::App for CenterStageApp {
                     self.devices = self.router.refresh_devices();
                     self.profile_picker.sync_with_devices(&self.devices);
                 }
+                ProfilePickerAction::SetDeviceChannels {
+                    device_id,
+                    bt_mac,
+                    channels,
+                } => {
+                    let probe = AudioDeviceInfo {
+                        id: device_id.clone(),
+                        bt_mac,
+                        ..Default::default()
+                    };
+                    let key = device_channel_override_key(&probe);
+                    let ch = channels.clamp(1, 2);
+                    self.settings.scanned_device_channels.insert(key, ch);
+                    apply_scanned_device_channels(
+                        &mut self.devices,
+                        &self.settings.scanned_device_channels,
+                    );
+                    self.profile_picker.sync_with_devices(&self.devices);
+                    self.commit_settings(true);
+                    self.show_toast(
+                        if ch == 1 {
+                            "Set speaker mode to 1-ch (Mono)".to_string()
+                        } else {
+                            "Set speaker mode to 2-ch (L, R)".to_string()
+                        },
+                        false,
+                    );
+                }
+                ProfilePickerAction::OpenInstructions => {
+                    self.stop_setup_test_tone();
+                    self.profile_picker.visible = false;
+                    self.show_welcome_onboarding = true;
+                    self.onboarding_opened_at = Instant::now();
+                }
                 ProfilePickerAction::OpenDeviceSetup => {
                     self.stop_setup_test_tone();
                     self.return_to_profile_picker = true;
@@ -5091,6 +6375,7 @@ impl eframe::App for CenterStageApp {
                     self.router.set_solo_device_test(false, "", SpeakerRole::FrontLR, 0.0);
                     self.router.set_tester(false, "none", 0.0, self.tester_vol);
                     self.settings.device_configured = true;
+                    self.settings.seen_instruction_screen = true;
                     self.settings.layout_profile = profile;
                     self.settings.ask_profile_on_launch = ask_on_launch;
                     self.settings.preferred_speaker_count = preferred_count;
@@ -5118,9 +6403,11 @@ impl eframe::App for CenterStageApp {
                         self.settings.enable_laptop_speaker = true;
                         self.settings.laptop_speaker_role = SpeakerRole::Center;
                     } else if profile == LayoutProfile::CombineAllMono {
+                        self.settings.center_device_id.clear();
                         self.settings.enable_laptop_speaker = picks.iter().any(|p| !p.is_bluetooth);
                         self.settings.laptop_speaker_role = SpeakerRole::MonoAll;
                     } else {
+                        self.settings.center_device_id.clear();
                         let has_lap = picks.iter().any(|p| {
                             self.devices.iter().any(|d| d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint)
                         });
@@ -5128,8 +6415,33 @@ impl eframe::App for CenterStageApp {
                         if let Some(lap_p) = picks.iter().find(|p| {
                             self.devices.iter().any(|d| d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint)
                         }) {
-                            self.settings.center_device_id = lap_p.device_id.clone();
                             self.settings.laptop_speaker_role = lap_p.role;
+                        }
+                    }
+                    // When built-in laptop speakers pair alongside external/BT speakers, ensure a clean loudness balance
+                    if picks.len() >= 2 {
+                        if let Some(lap_pick) = picks.iter().find(|p| {
+                            !p.is_bluetooth
+                                && self.devices.iter().any(|d| {
+                                    d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint
+                                })
+                        }) {
+                            let has_other_ext = picks
+                                .iter()
+                                .any(|p| !p.device_id.eq_ignore_ascii_case(&lap_pick.device_id));
+                            if has_other_ext {
+                                let saved = lookup_saved_device_gain(&self.settings.device_gains_db, &lap_pick.device_id);
+                                let boost = saved.filter(|&v| v >= 2.0).unwrap_or(4.5);
+                                let split_fr = picks.iter().any(|p| p.role == SpeakerRole::FrontLeft)
+                                    && picks.iter().any(|p| p.role == SpeakerRole::FrontRight);
+                                apply_laptop_makeup_to_settings(
+                                    &mut self.settings,
+                                    &lap_pick.device_id,
+                                    lap_pick.role,
+                                    boost,
+                                    split_fr,
+                                );
+                            }
                         }
                     }
                     self.settings.rear_device_id = pick_id_for(SpeakerRole::RearLeft)
@@ -5154,11 +6466,17 @@ impl eframe::App for CenterStageApp {
                     self.settings.mute_rear_right = false;
                     self.settings.mute_woofer = false;
 
+                    let rec_preset = recommended_routing_preset_for_setup(&self.settings);
+                    apply_routing_preset_to_settings(&mut self.settings, rec_preset);
+                    self.settings.test_calibration_locked = false;
+                    self.settings.test_calibrated_summary.clear();
+
                     self.commit_settings(true);
                     self.profile_picker.visible = false;
                     self.show_welcome_onboarding = false;
                     self.main_transition_start = Some(Instant::now());
-                    // Show the Testing & Sync screen immediately after choosing channels and run the 30-second test
+                    // Show focused Testing & Sync screen with all extra options hidden until user clicks Next: Open Mixer
+                    self.focused_test_flow = true;
                     self.active_test_channel = "none".to_string();
                     self.switch_tab(NavTab::TestSync, ctx);
                     if !picks.is_empty() {
@@ -5182,6 +6500,7 @@ impl eframe::App for CenterStageApp {
                 ProfilePickerAction::SkipToDashboard { ask_on_launch } => {
                     self.stop_setup_test_tone();
                     self.settings.ask_profile_on_launch = ask_on_launch;
+                    self.settings.seen_instruction_screen = true;
                     self.commit_settings(true);
                     self.profile_picker.visible = false;
                     self.show_welcome_onboarding = false;
@@ -5226,7 +6545,13 @@ impl eframe::App for CenterStageApp {
             return;
         }
 
-        let show_sidebar = ctx.screen_rect().width() >= 920.0;
+        let focused_testing = is_focused_testing_active(
+            self.active_tab == NavTab::TestSync,
+            self.focused_test_flow,
+            self.test30_status.running,
+        );
+
+        let show_sidebar = !focused_testing && ctx.screen_rect().width() >= 920.0;
         if show_sidebar {
             egui::SidePanel::left("studio_nav_sidebar")
                 .resizable(false)
@@ -5249,16 +6574,22 @@ impl eframe::App for CenterStageApp {
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.multiply_opacity(main_alpha);
-                self.render_top_bar(ui, !show_sidebar);
+                if focused_testing {
+                    self.render_focused_test_header(ui);
+                } else {
+                    self.render_top_bar(ui, !show_sidebar);
+                }
             });
 
-        egui::TopBottomPanel::bottom("main_bottom_panel")
-            .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 7.0)))
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(main_alpha);
-                self.render_footer(ui);
-            });
+        if !focused_testing {
+            egui::TopBottomPanel::bottom("main_bottom_panel")
+                .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 7.0)))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(main_alpha);
+                    self.render_footer(ui);
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(Frame::none().fill(BG_APP).inner_margin(Margin::symmetric(14.0, 6.0)))
@@ -5268,22 +6599,30 @@ impl eframe::App for CenterStageApp {
                 }
                 ui.multiply_opacity(main_alpha);
                 ScrollArea::vertical()
-                    .id_salt("main_tab_scroll")
+                    .id_salt(if focused_testing { "focused_test_scroll" } else { "main_tab_scroll" })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.render_warning_banner(ui);
-                        self.render_pending_action_card(ui);
-                        match self.active_tab {
-                            NavTab::Listen => self.render_listen_tab(ui),
-                            NavTab::AdvancedSettings => self.render_advanced_settings_tab(ui),
-                            NavTab::SpeakersSync => self.render_speakers_sync_tab(ui),
-                            NavTab::TuningEq => self.render_tuning_eq_tab(ui),
-                            NavTab::RoutingMedia => self.render_routing_media_tab(ui),
-                            NavTab::TestSync => self.render_tester_tab(ui),
+                        if focused_testing {
+                            self.render_focused_testing_view(ui);
+                        } else {
+                            match self.active_tab {
+                                NavTab::Listen => self.render_listen_tab(ui),
+                                NavTab::Channels => self.render_channels_tab(ui),
+                                NavTab::AdvancedSettings => self.render_advanced_settings_tab(ui),
+                                NavTab::SpeakersSync => self.render_speakers_sync_tab(ui),
+                                NavTab::TuningEq => self.render_tuning_eq_tab(ui),
+                                NavTab::RoutingMedia => self.render_routing_media_tab(ui),
+                                NavTab::TestSync => self.render_tester_tab(ui),
+                            }
                         }
                         ui.add_space(10.0);
                     });
             });
+
+        if !focused_testing && self.pending_action.is_some() {
+            self.render_pending_action_modal(ctx);
+        }
 
         if let Some((ref msg, is_err, _)) = self.toast_msg {
             egui::Area::new(Id::new("toast_overlay_v2"))
@@ -5311,6 +6650,150 @@ impl eframe::App for CenterStageApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.video_player.clear();
         self.router.stop();
+        if !self.settings.virtual_master_prev_default_id.is_empty() {
+            self.settings.virtual_master_prev_default_id.clear();
+            self.store.save(self.settings.clone(), true);
+        }
+    }
+}
+
+impl CenterStageApp {
+    fn activate_virtual_master_bridge(&mut self, c: &crate::models::VirtualBridgeCableInfo) {
+        let cur_def = get_default_render_endpoint_id();
+        if !cur_def.is_empty()
+            && !cur_def.eq_ignore_ascii_case(&c.render_id)
+            && !self.devices.iter().any(|d| {
+                d.id.eq_ignore_ascii_case(&cur_def)
+                    && is_virtual_audio_name(&d.name.to_lowercase())
+            })
+        {
+            self.settings.virtual_master_prev_default_id = cur_def;
+        }
+        self.settings.virtual_master_output = true;
+        self.show_toast(
+            format!(
+                "Virtual Master Bridge ON ({}) — auto-restores real speakers on Pause/Exit",
+                c.driver_label
+            ),
+            false,
+        );
+    }
+
+    fn render_virtual_master_bridge_box(&mut self, ui: &mut Ui, salt: &str) -> bool {
+        let mut changed = false;
+        let cable = detect_virtual_bridge_cable(&self.devices);
+        Frame::none()
+            .fill(BG_WELL)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if self.settings.virtual_master_output && cable.is_some() {
+                    STATUS_SUCCESS.linear_multiply(0.55)
+                } else {
+                    BORDER_LINE
+                },
+            ))
+            .inner_margin(Margin::symmetric(12.0, 9.0))
+            .rounding(Rounding::same(9.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Virtual Master Output Bridge (Optional)")
+                            .size(12.6)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (badge_txt, badge_col) = match cable {
+                            Some(ref c) if self.settings.virtual_master_output => {
+                                (format!("Active: {}", c.driver_label), STATUS_SUCCESS)
+                            }
+                            Some(ref c) => (format!("Driver Ready: {}", c.driver_label), ACCENT_CYAN),
+                            None => ("Optional Driver Not Installed".to_string(), TEXT_DIM),
+                        };
+                        Frame::none()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, badge_col.linear_multiply(0.65)))
+                            .inner_margin(Margin::symmetric(8.0, 3.0))
+                            .rounding(Rounding::same(99.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(badge_txt).size(10.6).color(badge_col));
+                            });
+                    });
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    let mut vm_on = self.settings.virtual_master_output;
+                    if toggle_switch(
+                        ui,
+                        salt,
+                        &mut vm_on,
+                        ACCENT_CYAN,
+                        "Optional: route Windows default output through a signed virtual cable (e.g. VB-Audio Virtual Cable) so CenterStage synchronizes multiple Bluetooth speakers & Subwoofer isolation simultaneously. Restores normal speakers on Pause/Exit.",
+                    ) {
+                        if vm_on {
+                            if let Some(ref c) = cable {
+                                self.activate_virtual_master_bridge(c);
+                                changed = true;
+                            } else {
+                                self.settings.virtual_master_output = false;
+                                self.show_toast(
+                                    "No signed virtual cable detected — install VB-Audio Virtual Cable to use Virtual Master Mode",
+                                    true,
+                                );
+                            }
+                        } else {
+                            self.settings.virtual_master_output = false;
+                            changed = true;
+                            self.show_toast(
+                                "Virtual Master Bridge OFF — restored standard zero-driver Live mode",
+                                false,
+                            );
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Act as Windows Master Output Device (Sync Multi-BT)")
+                            .size(12.0)
+                            .color(if cable.is_some() || self.settings.virtual_master_output {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    );
+                    if cable.is_none() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                Some(VectorIcon::Refresh),
+                                "Scan Drivers",
+                                false,
+                                ACCENT_CYAN,
+                                "Rescan Windows audio devices for VB-Audio Virtual Cable or Voicemeeter",
+                            ) {
+                                self.devices = self.router.refresh_devices();
+                                if detect_virtual_bridge_cable(&self.devices).is_some() {
+                                    self.show_toast("Detected virtual audio cable driver!", false);
+                                } else {
+                                    self.show_toast("No virtual audio cable detected yet", false);
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(4.0);
+                let hint = if let Some(ref c) = cable {
+                    format!(
+                        "Sink: {} ({} ch). Zero effect when OFF; when ON, Windows audio routes safely to CenterStage and auto-restores on Pause or Exit.",
+                        c.render_name, c.render_channels
+                    )
+                } else {
+                    "Requires an optional signed virtual cable (such as free VB-Audio Virtual Cable) only when syncing 2-3 Bluetooth speakers together. Zero effect on default mode.".to_string()
+                };
+                ui.add(Label::new(RichText::new(hint).size(10.8).color(TEXT_MUTED)).wrap());
+            });
+        changed
     }
 }
 
@@ -5599,6 +7082,673 @@ fn sidebar_util_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool)
         if active { TEXT_PRIMARY } else { TEXT_MUTED },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+impl CenterStageApp {
+    // -------------------------------------------------------------------------
+    // CHANNELS & CONNECTED DEVICE VOLUMES CONSOLE
+    // -------------------------------------------------------------------------
+    fn render_channels_tab(&mut self, ui: &mut Ui) {
+        let mut live_dirty = false;
+        let mut persist_dirty = false;
+        let split_fr = (self.settings.configured_speakers.iter().any(|p| p.role == SpeakerRole::FrontLeft)
+            && self.settings.configured_speakers.iter().any(|p| p.role == SpeakerRole::FrontRight))
+            || has_split_front_telemetry(&self.telemetry);
+
+        ui.columns(2, |cols| {
+            // Left Column: All Connected Windows Devices (Hardware Volume 0-100% + Mute + CenterStage Trim)
+            studio_card(&mut cols[0], |ui| {
+                ui.horizontal(|ui| {
+                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(bar_r, Rounding::same(1.5), ACCENT_CYAN);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Connected Device Volumes")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Refresh),
+                            "Refresh",
+                            false,
+                            ACCENT_CYAN,
+                            "Rescan active Windows audio devices and sync Windows volumes",
+                        ) {
+                            self.devices = self.router.refresh_devices();
+                            self.show_toast(
+                                format!("Refreshed devices ({} found)", self.devices.len()),
+                                false,
+                            );
+                        }
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Unmute),
+                            "Set All Windows 100%",
+                            false,
+                            ACCENT_AMBER,
+                            "Unmute and set all connected Windows speakers to 100% volume",
+                        ) {
+                            let ids: Vec<String> = crate::profile_picker::clean_available_speakers(&self.devices)
+                                .into_iter()
+                                .map(|d| d.id)
+                                .collect();
+                            let cnt = unmute_render_endpoints(&ids, 100);
+                            self.devices = self.router.refresh_devices();
+                            self.show_toast(
+                                format!("Updated Windows volume on {cnt} speaker(s)"),
+                                false,
+                            );
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Control each connected speaker's Windows hardware volume (0–100%) and per-device gain.")
+                        .size(11.6)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                let clean_devs = crate::profile_picker::clean_available_speakers(&self.devices);
+                if clean_devs.is_empty() {
+                    Frame::none()
+                        .fill(BG_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::same(14.0))
+                        .rounding(Rounding::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("No active output speakers detected. Click Refresh or check Windows Sound.")
+                                    .size(12.2)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                } else {
+                    for dev in &clean_devs {
+                        let kind_txt = if dev.is_bluetooth {
+                            "Bluetooth"
+                        } else if dev.is_laptop_hint {
+                            "Built-in Laptop"
+                        } else {
+                            "Wired Output"
+                        };
+                        let ch_txt = if dev.channels == 1 {
+                            "1-ch Mono".to_string()
+                        } else if dev.channels >= 6 {
+                            format!("{}-ch Surround", dev.channels)
+                        } else {
+                            format!("{}-ch", dev.channels.max(2))
+                        };
+                        let active_matches: Vec<&ActiveSpeakerStatus> = self
+                            .telemetry
+                            .active_speakers
+                            .iter()
+                            .filter(|s| s.device_id.eq_ignore_ascii_case(&dev.id))
+                            .collect();
+                        let roles_txt = if !active_matches.is_empty() {
+                            active_matches
+                                .iter()
+                                .map(|s| s.role.short_label())
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        } else {
+                            let cfg_roles: Vec<&str> = self
+                                .settings
+                                .configured_speakers
+                                .iter()
+                                .filter(|p| p.device_id.eq_ignore_ascii_case(&dev.id))
+                                .map(|p| p.role.short_label())
+                                .collect();
+                            if cfg_roles.is_empty() {
+                                "Standby".to_string()
+                            } else {
+                                cfg_roles.join(" · ")
+                            }
+                        };
+                        let live_lvl = active_matches
+                            .iter()
+                            .map(|s| s.level)
+                            .fold(0.0_f64, f64::max);
+                        let acc = if dev.is_bluetooth { ACCENT_AMBER } else { ACCENT_CYAN };
+                        let primary_role = active_matches
+                            .first()
+                            .map(|s| s.role)
+                            .or_else(|| {
+                                self.settings
+                                    .configured_speakers
+                                    .iter()
+                                    .find(|p| p.device_id.eq_ignore_ascii_case(&dev.id))
+                                    .map(|p| p.role)
+                            });
+
+                        let win_pct = dev.win_volume_pct.clamp(0, 100);
+                        let mut win_muted = dev.win_muted;
+
+                        Frame::none()
+                            .fill(BG_SUBCARD)
+                            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                            .inner_margin(Margin::symmetric(12.0, 10.0))
+                            .rounding(Rounding::same(11.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dr.center(),
+                                        3.2,
+                                        if win_muted { STATUS_RED } else { acc },
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&dev.name)
+                                                    .size(12.8)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            if dev.is_default {
+                                                Frame::none()
+                                                    .fill(ACCENT_CYAN.linear_multiply(0.14))
+                                                    .stroke(Stroke::new(0.8_f32, ACCENT_CYAN.linear_multiply(0.5)))
+                                                    .inner_margin(Margin::symmetric(6.0, 1.5))
+                                                    .rounding(Rounding::same(99.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(RichText::new("Default").size(9.5).color(ACCENT_CYAN));
+                                                    });
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(format!("{kind_txt} · {ch_txt} · Assigned: {roles_txt}"))
+                                                .size(10.8)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let btn_lbl = if win_muted { "Muted (Win)" } else { "Mute Win" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_lbl)
+                                                        .size(10.5)
+                                                        .color(if win_muted { STATUS_RED } else { TEXT_PRIMARY }),
+                                                )
+                                                .fill(if win_muted {
+                                                    STATUS_RED.linear_multiply(0.16)
+                                                } else {
+                                                    BG_CONTROL
+                                                })
+                                                .stroke(Stroke::new(0.9_f32, if win_muted { STATUS_RED } else { BORDER_LINE }))
+                                                .rounding(Rounding::same(99.0))
+                                                .min_size(Vec2::new(72.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let next_m = !win_muted;
+                                            if set_render_endpoint_mute(&dev.id, next_m).is_ok() {
+                                                win_muted = next_m;
+                                                if let Some(d_mut) = self.devices.iter_mut().find(|x| x.id == dev.id) {
+                                                    d_mut.win_muted = next_m;
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+
+                                if live_lvl > 0.002 {
+                                    ui.add_space(4.0);
+                                    let (mr, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 4.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(mr, Rounding::same(2.0), BG_WELL);
+                                    let pct_bar = (live_lvl.sqrt() * 1.15).clamp(0.0, 1.0) as f32;
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(mr.min, Vec2::new(mr.width() * pct_bar, mr.height())),
+                                        Rounding::same(2.0),
+                                        acc,
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                let mut win_f = win_pct as f32;
+                                let (wc, _) = studio_slider(
+                                    ui,
+                                    &format!("ch_dev_win_{}", dev.id),
+                                    "Windows Device Volume",
+                                    &mut win_f,
+                                    0.0..=100.0,
+                                    100.0,
+                                    if win_muted { TEXT_DIM } else { acc },
+                                    "Direct Windows hardware speaker volume (0% to 100%)",
+                                    |v| format!("{:.0}%", v.round()),
+                                );
+                                if wc {
+                                    let next_pct = win_f.round().clamp(0.0, 100.0) as i32;
+                                    if next_pct != win_pct && set_render_endpoint_volume_pct(&dev.id, next_pct).is_ok() {
+                                        if win_muted && next_pct > 0 {
+                                            let _ = set_render_endpoint_mute(&dev.id, false);
+                                            win_muted = false;
+                                        }
+                                        if let Some(d_mut) = self.devices.iter_mut().find(|x| x.id == dev.id) {
+                                            d_mut.win_volume_pct = next_pct;
+                                            d_mut.win_muted = win_muted;
+                                        }
+                                    }
+                                }
+
+                                // Also allow direct CenterStage dB trim per assigned device
+                                if let Some(role) = primary_role {
+                                    ui.add_space(4.0);
+                                    let mut cs_db = lookup_saved_device_gain(&self.settings.device_gains_db, &dev.id)
+                                        .unwrap_or_else(|| match role {
+                                            SpeakerRole::Center => self.settings.center_gain_db,
+                                            SpeakerRole::FrontRight if split_fr => self.settings.front_right_gain_db,
+                                            SpeakerRole::RearLeft | SpeakerRole::SideLeft => self.settings.rear_gain_db,
+                                            SpeakerRole::RearRight | SpeakerRole::SideRight => self.settings.rear_right_gain_db,
+                                            SpeakerRole::Subwoofer => self.settings.woofer_gain_db,
+                                            _ => self.settings.external_gain_db,
+                                        }) as f32;
+                                    let (tc, ts) = studio_slider(
+                                        ui,
+                                        &format!("ch_dev_trim_{}", dev.id),
+                                        "CenterStage Boost / Trim",
+                                        &mut cs_db,
+                                        -24.0..=18.0,
+                                        0.0,
+                                        ACCENT_AMBER,
+                                        "Additional CenterStage gain boost or trim on this device (-24 to +18 dB)",
+                                        |v| format!("{:+.1} dB", v),
+                                    );
+                                    if tc || ts {
+                                        let next_db = (cs_db as f64 * 10.0).round() / 10.0;
+                                        apply_laptop_makeup_to_settings(
+                                            &mut self.settings,
+                                            &dev.id,
+                                            role,
+                                            next_db,
+                                            split_fr,
+                                        );
+                                        if ts {
+                                            persist_dirty = true;
+                                        } else {
+                                            live_dirty = true;
+                                        }
+                                    }
+                                }
+                            });
+                        ui.add_space(8.0);
+                    }
+                }
+            });
+
+            // Right Column: All Discrete Surround Channel Levels + Master Volume
+            studio_card(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(bar_r, Rounding::same(1.5), ACCENT_AMBER);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Surround Channel Levels")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Refresh),
+                            "Reset 0 dB",
+                            false,
+                            ACCENT_AMBER,
+                            "Reset all individual surround channel trims back to default levels",
+                        ) {
+                            self.settings.master_volume = 1.0;
+                            self.settings.external_gain_db = 0.0;
+                            self.settings.front_right_gain_db = 0.0;
+                            self.settings.center_gain_db = 1.0;
+                            self.settings.rear_gain_db = 0.0;
+                            self.settings.rear_right_gain_db = 0.0;
+                            self.settings.woofer_gain_db = 2.0;
+                            self.settings.device_gains_db.clear();
+                            persist_dirty = true;
+                            self.show_toast("Reset all channel levels to default", false);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Fine-tune every surround channel separately while viewing live output meters.")
+                        .size(11.6)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                // Master Volume Bar
+                Frame::none()
+                    .fill(BG_SUBCARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .rounding(Rounding::same(10.0))
+                    .show(ui, |ui| {
+                        let mut mv_pct = (self.settings.master_volume * 100.0) as f32;
+                        let (mc, ms) = studio_slider(
+                            ui,
+                            "ch_master_vol",
+                            "Master Volume (All Channels)",
+                            &mut mv_pct,
+                            0.0..=125.0,
+                            100.0,
+                            ACCENT_CYAN,
+                            "Overall master output volume scaling all connected speakers",
+                            |v| format!("{:.0}%", v.round()),
+                        );
+                        if mc {
+                            self.settings.master_volume = (mv_pct as f64 / 100.0).clamp(0.0, 1.25);
+                            live_dirty = true;
+                        }
+                        if ms {
+                            persist_dirty = true;
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // 2x3 Grid of All Surround Channels
+                ui.columns(2, |gcols| {
+                    // Row 1 Col 0: Front Left (or Front L/R)
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[0],
+                        "ch_tile_fl",
+                        if split_fr { "Front Left" } else { "Front L/R" },
+                        0.0,
+                        &mut self.settings.external_gain_db,
+                        &mut self.settings.mute_external,
+                        -24.0..=18.0,
+                        self.telemetry.ext_left,
+                        ACCENT_CYAN,
+                        self.master_mute,
+                        true,
+                        None,
+                        None,
+                    );
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+
+                    // Row 1 Col 1: Front Right
+                    let (fr_label, fr_note) = if split_fr {
+                        ("Front Right", None)
+                    } else {
+                        ("Front Right", Some("Linked L+R"))
+                    };
+                    let mut dummy_fr = self.settings.external_gain_db;
+                    let fr_gain_ref = if split_fr {
+                        &mut self.settings.front_right_gain_db
+                    } else {
+                        &mut dummy_fr
+                    };
+                    let fr_mute_ref = if split_fr {
+                        &mut self.settings.mute_front_right
+                    } else {
+                        &mut self.settings.mute_external
+                    };
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[1],
+                        "ch_tile_fr",
+                        fr_label,
+                        0.0,
+                        fr_gain_ref,
+                        fr_mute_ref,
+                        -24.0..=18.0,
+                        self.telemetry.ext_right,
+                        ACCENT_CYAN,
+                        self.master_mute,
+                        true,
+                        fr_note,
+                        None,
+                    );
+                    if !split_fr && (ld || pd) {
+                        self.settings.external_gain_db = dummy_fr;
+                    }
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+
+                    gcols[0].add_space(8.0);
+                    gcols[1].add_space(8.0);
+
+                    // Row 2 Col 0: Center (Dialogue)
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[0],
+                        "ch_tile_c",
+                        "Center (Dialogue)",
+                        1.0,
+                        &mut self.settings.center_gain_db,
+                        &mut self.settings.mute_laptop,
+                        -24.0..=18.0,
+                        self.telemetry.lap_left,
+                        ACCENT_AMBER,
+                        self.master_mute,
+                        true,
+                        None,
+                        None,
+                    );
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+
+                    // Row 2 Col 1: Subwoofer / LFE
+                    let mut sub_en = self.settings.enable_woofer;
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[1],
+                        "ch_tile_sub",
+                        "Subwoofer / LFE",
+                        2.0,
+                        &mut self.settings.woofer_gain_db,
+                        &mut self.settings.mute_woofer,
+                        -24.0..=15.0,
+                        self.telemetry.woofer_level,
+                        ACCENT_AMBER,
+                        self.master_mute,
+                        sub_en,
+                        None,
+                        Some(("ch_sub_en", &mut sub_en)),
+                    );
+                    if sub_en != self.settings.enable_woofer {
+                        self.settings.enable_woofer = sub_en;
+                        persist_dirty = true;
+                    }
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+
+                    gcols[0].add_space(8.0);
+                    gcols[1].add_space(8.0);
+
+                    // Row 3 Col 0: Rear Left
+                    let mut rear_en = self.settings.enable_rear;
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[0],
+                        "ch_tile_rl",
+                        "Rear Left",
+                        0.0,
+                        &mut self.settings.rear_gain_db,
+                        &mut self.settings.mute_rear,
+                        -24.0..=15.0,
+                        self.telemetry.rear_left,
+                        ACCENT_CYAN,
+                        self.master_mute,
+                        rear_en,
+                        None,
+                        Some(("ch_rear_en", &mut rear_en)),
+                    );
+                    if rear_en != self.settings.enable_rear {
+                        self.settings.enable_rear = rear_en;
+                        persist_dirty = true;
+                    }
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+
+                    // Row 3 Col 1: Rear Right
+                    let (ld, pd) = channel_mixer_tile(
+                        &mut gcols[1],
+                        "ch_tile_rr",
+                        "Rear Right",
+                        0.0,
+                        &mut self.settings.rear_right_gain_db,
+                        &mut self.settings.mute_rear_right,
+                        -24.0..=15.0,
+                        self.telemetry.rear_right,
+                        ACCENT_CYAN,
+                        self.master_mute,
+                        self.settings.enable_rear,
+                        if !self.settings.enable_rear { Some("Rear Off") } else { None },
+                        None,
+                    );
+                    live_dirty |= ld;
+                    persist_dirty |= pd;
+                });
+            });
+        });
+
+        if persist_dirty || live_dirty {
+            for sp in &self.telemetry.active_speakers {
+                if sp.device_id.is_empty() {
+                    continue;
+                }
+                let val_db = match sp.role {
+                    SpeakerRole::FrontLR | SpeakerRole::FrontLeft | SpeakerRole::MonoAll | SpeakerRole::MirrorAll => self.settings.external_gain_db,
+                    SpeakerRole::FrontRight => {
+                        if split_fr {
+                            self.settings.front_right_gain_db
+                        } else {
+                            self.settings.external_gain_db
+                        }
+                    }
+                    SpeakerRole::Center => self.settings.center_gain_db,
+                    SpeakerRole::SideLeft | SpeakerRole::RearLeft => self.settings.rear_gain_db,
+                    SpeakerRole::SideRight | SpeakerRole::RearRight => self.settings.rear_right_gain_db,
+                    SpeakerRole::Subwoofer => self.settings.woofer_gain_db,
+                };
+                persist_device_gain_in_map(&mut self.settings.device_gains_db, &sp.device_id, val_db);
+            }
+            if persist_dirty {
+                self.commit_settings(true);
+            } else {
+                self.commit_settings(false);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_mixer_tile(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    default_db: f64,
+    gain_db: &mut f64,
+    mute: &mut bool,
+    range_db: std::ops::RangeInclusive<f64>,
+    level: f64,
+    accent: Color32,
+    master_mute: bool,
+    enabled: bool,
+    tag_note: Option<&str>,
+    enable_toggle: Option<(&str, &mut bool)>,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut stopped = false;
+    let is_muted = master_mute || *mute || !enabled;
+    let eff_acc = if is_muted { TEXT_DIM } else { accent };
+
+    Frame::none()
+        .fill(BG_SUBCARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(10.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 2.8, eff_acc);
+                ui.label(
+                    RichText::new(label)
+                        .size(12.2)
+                        .strong()
+                        .color(if is_muted { TEXT_MUTED } else { TEXT_PRIMARY }),
+                );
+                if let Some(note) = tag_note {
+                    ui.label(RichText::new(format!("({note})")).size(10.0).color(TEXT_DIM));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let m_btn = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if *mute { "Muted" } else { "Mute" })
+                                    .size(10.0)
+                                    .color(if *mute { STATUS_RED } else { TEXT_MUTED }),
+                            )
+                            .fill(if *mute {
+                                STATUS_RED.linear_multiply(0.18)
+                            } else {
+                                BG_CONTROL
+                            })
+                            .stroke(Stroke::new(0.8_f32, if *mute { STATUS_RED } else { BORDER_LINE }))
+                            .rounding(Rounding::same(99.0))
+                            .min_size(Vec2::new(42.0, 20.0)),
+                        );
+                    if m_btn.clicked() {
+                        *mute = !*mute;
+                        stopped = true;
+                    }
+                    if let Some((tog_salt, tog_ref)) = enable_toggle {
+                        toggle_switch(ui, tog_salt, tog_ref, accent, "Enable or bypass this surround channel");
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+            ui.painter().rect_filled(mr, Rounding::same(2.0), BG_WELL);
+            if !is_muted && level > 0.002 {
+                let pct = (level.sqrt() * 1.15).clamp(0.0, 1.0) as f32;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(mr.min, Vec2::new(mr.width() * pct, mr.height())),
+                    Rounding::same(2.0),
+                    eff_acc,
+                );
+            }
+
+            ui.add_space(4.0);
+            let mut v = *gain_db as f32;
+            let (c, s) = studio_slider(
+                ui,
+                id_salt,
+                "Level",
+                &mut v,
+                (*range_db.start() as f32)..=(*range_db.end() as f32),
+                default_db as f32,
+                eff_acc,
+                &format!("{label} channel level"),
+                |val| {
+                    if *mute {
+                        "Muted".to_string()
+                    } else if !enabled {
+                        "Off".to_string()
+                    } else {
+                        format!("{:+.1} dB", val)
+                    }
+                },
+            );
+            if c {
+                *gain_db = (v as f64 * 10.0).round() / 10.0;
+                changed = true;
+            }
+            if s {
+                stopped = true;
+            }
+        });
+
+    (changed, stopped)
 }
 
 fn nav_pill_button(ui: &mut Ui, icon: VectorIcon, label: &str, active: bool) -> bool {
@@ -6006,6 +8156,73 @@ fn segmented_3(
     );
 }
 
+fn studio_slider_track(
+    ui: &mut Ui,
+    id_salt: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_val: f32,
+    accent: Color32,
+    tooltip: &str,
+    row_h: f32,
+    thumb_r: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut stopped = false;
+
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1e-5);
+
+    if resp.double_clicked() {
+        *val = default_val.clamp(min, max);
+        changed = true;
+        stopped = true;
+    } else if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let pad = (thumb_r + 1.5).max(5.0);
+            let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0).max(1.0))
+                .clamp(0.0, 1.0);
+            *val = min + t * span;
+            changed = true;
+        }
+    }
+    if resp.drag_stopped() {
+        stopped = true;
+    }
+    let tip_full = format!("{tooltip}\nDouble-click to reset to default");
+    dark_tooltip(resp.clone(), &tip_full);
+
+    let p = ui.painter_at(rect);
+    let pad = (thumb_r + 1.5).max(5.0);
+    let half_track = if row_h < 16.0 { 2.2 } else { 3.0 };
+    let track_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + pad, rect.center().y - half_track),
+        Pos2::new(rect.right() - pad, rect.center().y + half_track),
+    );
+    p.rect_filled(track_rect, Rounding::same(half_track), BG_WELL);
+
+    let norm = ((*val - min) / span).clamp(0.0, 1.0);
+    let fill_right = egui::lerp(track_rect.left()..=track_rect.right(), norm);
+    let fill_rect = Rect::from_min_max(
+        track_rect.min,
+        Pos2::new(fill_right, track_rect.max.y),
+    );
+    p.rect_filled(fill_rect, Rounding::same(half_track), accent.linear_multiply(0.9));
+
+    let thumb = Pos2::new(fill_right, rect.center().y);
+    if resp.hovered() || resp.dragged() {
+        p.circle_filled(thumb, thumb_r + 3.5, accent.linear_multiply(0.24));
+    }
+    p.circle_filled(thumb, thumb_r, TEXT_PRIMARY);
+    p.circle_stroke(thumb, thumb_r, Stroke::new(1.8_f32, accent));
+
+    let _ = id_salt;
+    (changed, stopped)
+}
+
 /// Consistent Studio Slider:
 /// Line 1: Label (left) + Formatted Tabular Value (right)
 /// Line 2: Full-width smooth slider track (double-click resets to default_val)
@@ -6039,58 +8256,145 @@ fn studio_slider(
             });
         });
 
-        let w = ui.available_width().max(80.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click_and_drag());
-        let min = *range.start();
-        let max = *range.end();
-        let span = (max - min).max(1e-5);
-
-        if resp.double_clicked() {
-            *val = default_val.clamp(min, max);
-            changed = true;
-            stopped = true;
-        } else if resp.dragged() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let pad = 8.0_f32;
-                let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0).max(1.0))
-                    .clamp(0.0, 1.0);
-                *val = min + t * span;
-                changed = true;
-            }
-        }
-        if resp.drag_stopped() {
-            stopped = true;
-        }
-        let tip_full = format!("{tooltip}\nDouble-click to reset to default");
-        dark_tooltip(resp.clone(), &tip_full);
-
-        let p = ui.painter_at(rect);
-        let pad = 8.0_f32;
-        let track_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + pad, rect.center().y - 3.0),
-            Pos2::new(rect.right() - pad, rect.center().y + 3.0),
-        );
-        p.rect_filled(track_rect, Rounding::same(3.0), BG_WELL);
-
-        let norm = ((*val - min) / span).clamp(0.0, 1.0);
-        let fill_right = egui::lerp(track_rect.left()..=track_rect.right(), norm);
-        let fill_rect = Rect::from_min_max(
-            track_rect.min,
-            Pos2::new(fill_right, track_rect.max.y),
-        );
-        p.rect_filled(fill_rect, Rounding::same(3.0), accent.linear_multiply(0.9));
-
-        let thumb = Pos2::new(fill_right, rect.center().y);
-        if resp.hovered() || resp.dragged() {
-            p.circle_filled(thumb, 10.0_f32, accent.linear_multiply(0.24));
-        }
-        p.circle_filled(thumb, 6.5_f32, TEXT_PRIMARY);
-        p.circle_stroke(thumb, 6.5_f32, Stroke::new(2.0_f32, accent));
-
-        let _ = id_salt;
+        let (c, s) = studio_slider_track(ui, id_salt, val, range, default_val, accent, tooltip, 20.0, 6.5);
+        changed = c;
+        stopped = s;
     });
 
     (changed, stopped)
+}
+
+fn desired_mode_for_state(
+    tab: NavTab,
+    in_modal_wizard: bool,
+    cal_running: bool,
+    manual_tone_playing: bool,
+    media_loaded: bool,
+) -> &'static str {
+    if in_modal_wizard {
+        return if manual_tone_playing { "test" } else { "live" };
+    }
+    match tab {
+        NavTab::RoutingMedia if media_loaded => "media",
+        NavTab::TestSync if cal_running || manual_tone_playing => "test",
+        _ => "live",
+    }
+}
+
+fn latency_mode_name(mode: &str) -> &'static str {
+    match mode {
+        "low" | "ultra" => "Ultra-Low",
+        "smooth" | "safe" => "Smooth",
+        _ => "Balanced",
+    }
+}
+
+fn render_test_locked_pill(ui: &mut Ui) -> bool {
+    Frame::none()
+        .fill(ACCENT_AMBER.linear_multiply(0.14))
+        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.55)))
+        .inner_margin(Margin::symmetric(8.0, 2.0))
+        .rounding(Rounding::same(99.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Locked by Test")
+                    .size(10.3)
+                    .strong()
+                    .color(ACCENT_AMBER),
+            )
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Calibrated & locked by 30s Test — click to unlock (changing calibrated settings may affect your audio experience)")
+        .clicked()
+}
+
+fn set_matrix_cell(m: &mut RoutingMatrix, row: usize, col: usize, value: f64) {
+    let mix = match row {
+        0 => &mut m.ext_left,
+        1 => &mut m.ext_right,
+        2 => &mut m.lap_left,
+        3 => &mut m.lap_right,
+        4 => &mut m.rear_left,
+        5 => &mut m.rear_right,
+        6 => &mut m.woofer,
+        _ => return,
+    };
+    let v = value.clamp(0.0, 1.0);
+    match col {
+        0 => mix.fl = v,
+        1 => mix.fr = v,
+        2 => mix.fc = v,
+        3 => mix.lfe = v,
+        4 => mix.sl = v,
+        5 => mix.sr = v,
+        6 => mix.bl = v,
+        7 => mix.br = v,
+        _ => {}
+    }
+}
+
+fn apply_calibrated_override_action(
+    s: &mut AppSettings,
+    action: CalibratedOverrideAction,
+    unlock: bool,
+) {
+    if unlock {
+        s.test_calibration_locked = false;
+    }
+    match action {
+        CalibratedOverrideAction::SetLatencyMode(m) => s.latency_mode = m,
+        CalibratedOverrideAction::SetAutoAlign(en) => s.auto_sync_enabled = en,
+        CalibratedOverrideAction::SetChannelDelayTrim { channel, next_ms } => match channel {
+            DelayTrimChannel::External => s.external_delay_ms = next_ms,
+            DelayTrimChannel::Center => s.laptop_delay_ms = next_ms,
+            DelayTrimChannel::Rear => {
+                s.rear_delay_ms = next_ms;
+                if !s.rear_right_device_id.is_empty() {
+                    s.rear_right_delay_ms = next_ms;
+                }
+            }
+            DelayTrimChannel::Woofer => s.woofer_delay_ms = next_ms,
+        },
+        CalibratedOverrideAction::NudgeBtOffset { bt_id, delta_ms } => {
+            let cur = s
+                .calibrated_device_offsets_ms
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&bt_id))
+                .map(|(_, &v)| v)
+                .unwrap_or(220.0);
+            s.calibrated_device_offsets_ms
+                .insert(bt_id, (cur + delta_ms).clamp(0.0, 420.0));
+            s.auto_sync_enabled = true;
+        }
+        CalibratedOverrideAction::SetBtOffsetExact { bt_id, next_ms } => {
+            s.calibrated_device_offsets_ms
+                .insert(bt_id, next_ms.clamp(0.0, 420.0));
+            s.auto_sync_enabled = true;
+        }
+        CalibratedOverrideAction::SetWooferCrossoverHz(xo) => {
+            s.woofer_crossover_hz = xo.clamp(40.0, 220.0);
+        }
+        CalibratedOverrideAction::SetStrictSubOnly(en) => {
+            s.strict_sub_only = en;
+            if en && s.woofer_crossover_hz > 105.0 {
+                s.woofer_crossover_hz = 88.0;
+            }
+        }
+        CalibratedOverrideAction::SetRoutingPreset(choice) => {
+            apply_routing_preset_to_settings(s, choice);
+        }
+        CalibratedOverrideAction::SetCenterBleed(b) => {
+            s.center_bleed_ext = b;
+            s.matrix.ext_left.fc = b;
+            s.matrix.ext_right.fc = b;
+        }
+        CalibratedOverrideAction::SetMatrixCell { row, col, value } => {
+            set_matrix_cell(&mut s.matrix, row, col, value);
+        }
+        CalibratedOverrideAction::UnlockOnly => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6239,11 +8543,34 @@ fn apply_recommended_defaults_to_settings(s: &mut AppSettings) {
     s.laptop_speaker_role = SpeakerRole::Center;
     s.allow_multi_bt = true;
     s.multi_bt_default_v2 = true;
+    s.virtual_master_output = false;
     s.external_delay_ms = 0.0;
     s.laptop_delay_ms = 0.0;
     s.rear_delay_ms = 0.0;
     s.rear_right_delay_ms = 0.0;
     s.woofer_delay_ms = 0.0;
+}
+
+/// First launch (`!device_configured`) opens the instruction screen before Speaker Profile setup.
+/// Returning launches open Speaker Profile directly when `ask_profile_on_launch` is enabled.
+fn compute_initial_onboarding_visibility(settings: &AppSettings) -> (bool, bool) {
+    if !settings.seen_instruction_screen || !settings.device_configured {
+        (true, false)
+    } else if settings.ask_profile_on_launch {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+/// Hides navigation sidebars, tabs, footer, and extra panels during active testing or while
+/// awaiting the user to click "Next: Open Mixer ->" at the end of a focused test run.
+fn is_focused_testing_active(
+    active_tab_is_test: bool,
+    focused_test_flow: bool,
+    running_30s: bool,
+) -> bool {
+    running_30s || (active_tab_is_test && focused_test_flow)
 }
 
 fn has_split_front_telemetry(t: &EngineTelemetry) -> bool {
@@ -6539,37 +8866,41 @@ fn tester_pad_cardspec(
         };
         match ch {
             "fl" => {
-                if let Some(sp) = find_role(&[SpeakerRole::FrontLeft, SpeakerRole::FrontLR, SpeakerRole::MirrorAll], true) {
+                if let Some(sp) = find_role(&[SpeakerRole::FrontLeft, SpeakerRole::FrontLR, SpeakerRole::MirrorAll, SpeakerRole::MonoAll], true) {
                     return fmt_assigned("FL", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("FL", "", "", true);
             }
             "fr" => {
-                if let Some(sp) = find_role(&[SpeakerRole::FrontRight, SpeakerRole::FrontLR, SpeakerRole::MirrorAll], true) {
+                if let Some(sp) = find_role(&[SpeakerRole::FrontRight, SpeakerRole::FrontLR, SpeakerRole::MirrorAll, SpeakerRole::MonoAll], true) {
                     return fmt_assigned("FR", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("FR", "", "", true);
             }
             "fc" => {
-                if let Some(sp) = find_role(&[SpeakerRole::Center, SpeakerRole::MirrorAll], true) {
+                if let Some(sp) = find_role(&[SpeakerRole::Center, SpeakerRole::MirrorAll, SpeakerRole::MonoAll], true) {
                     return fmt_assigned("FC", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("FC", "", "", true);
             }
             "sl" => {
-                if let Some(sp) = find_role(&[SpeakerRole::RearLeft, SpeakerRole::MirrorAll], s.enable_rear) {
+                if let Some(sp) = find_role(&[SpeakerRole::RearLeft, SpeakerRole::SideLeft], true)
+                    .or_else(|| find_role(&[SpeakerRole::MirrorAll, SpeakerRole::MonoAll], s.enable_rear))
+                {
                     return fmt_assigned("SL", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("SL", "", "", s.enable_rear);
             }
             "sr" => {
-                if let Some(sp) = find_role(&[SpeakerRole::RearRight, SpeakerRole::MirrorAll], s.enable_rear) {
+                if let Some(sp) = find_role(&[SpeakerRole::RearRight, SpeakerRole::SideRight], true)
+                    .or_else(|| find_role(&[SpeakerRole::MirrorAll, SpeakerRole::MonoAll], s.enable_rear))
+                {
                     return fmt_assigned("SR", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("SR", "", "", s.enable_rear);
             }
             "lfe" => {
-                if let Some(sp) = find_role(&[SpeakerRole::Subwoofer, SpeakerRole::MirrorAll], s.enable_woofer) {
+                if let Some(sp) = find_role(&[SpeakerRole::Subwoofer, SpeakerRole::MirrorAll, SpeakerRole::MonoAll], s.enable_woofer) {
                     return fmt_assigned("LFE", &sp.device_id, &sp.device_name, true);
                 }
                 return fmt_assigned("LFE", "", "", s.enable_woofer);
@@ -6855,6 +9186,94 @@ fn onboarding_starter_card(
     );
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn paint_instruction_step_artwork(p: &egui::Painter, r: Rect, step: u8) {
+    let c = r.center();
+    let cream = TEXT_PRIMARY;
+    let soft = TEXT_MUTED;
+    match step {
+        1 => {
+            // Central speaker cabinet + 4 angled corner surround wedges + wave arcs (Image 1 Step 1)
+            let body = Rect::from_center_size(c, Vec2::new(22.0, 34.0));
+            p.rect_filled(body, Rounding::same(4.0), cream);
+            p.circle_filled(Pos2::new(c.x, c.y - 7.5), 4.0, BG_CARD);
+            p.circle_stroke(Pos2::new(c.x, c.y + 6.5), 6.0, Stroke::new(2.0_f32, BG_CARD));
+            p.circle_filled(Pos2::new(c.x, c.y + 6.5), 2.5, BG_CARD);
+            // Acoustic wave arcs left & right
+            for (dir, rad) in [(-1.0_f32, 16.0_f32), (-1.0, 22.0), (1.0, 16.0), (1.0, 22.0)] {
+                let pts: Vec<Pos2> = (-4..=4)
+                    .map(|k| {
+                        let a = (k as f32 / 4.0) * 0.55;
+                        Pos2::new(c.x + dir * (a.cos() * rad), c.y + a.sin() * rad)
+                    })
+                    .collect();
+                p.add(Shape::line(pts, Stroke::new(1.8_f32, cream)));
+            }
+            // 4 surround angled wedges at corners
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let cx = c.x + sx * 29.0;
+                let cy = c.y + sy * 21.0;
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(11.0, 8.0)),
+                    Rounding::same(2.0),
+                    soft,
+                );
+            }
+        }
+        2 => {
+            // Equalizer waveform bars + crisp lower-right stopwatch badge (Image 1 Step 2)
+            let bar_x = [-28.0_f32, -20.0, -12.0, -4.0, 4.0, 12.0, 20.0, 28.0];
+            let bar_h = [8.0_f32, 20.0, 12.0, 34.0, 46.0, 24.0, 16.0, 10.0];
+            for i in 0..bar_x.len() {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + bar_x[i], c.y - bar_h[i] * 0.5),
+                        Pos2::new(c.x + bar_x[i], c.y + bar_h[i] * 0.5),
+                    ],
+                    Stroke::new(3.2_f32, cream),
+                );
+            }
+            let sc = Pos2::new(c.x + 21.0, c.y + 18.0);
+            p.circle_filled(sc, 13.5, BG_CARD);
+            p.circle_stroke(sc, 12.0, Stroke::new(2.0_f32, cream));
+            p.line_segment(
+                [Pos2::new(sc.x - 4.0, sc.y - 14.5), Pos2::new(sc.x + 4.0, sc.y - 14.5)],
+                Stroke::new(2.2_f32, cream),
+            );
+            p.line_segment([sc, Pos2::new(sc.x, sc.y - 6.0)], Stroke::new(1.8_f32, ACCENT_AMBER));
+            p.line_segment([sc, Pos2::new(sc.x + 5.0, sc.y + 2.0)], Stroke::new(1.8_f32, ACCENT_AMBER));
+        }
+        _ => {
+            // Rounded mixer sliders card + Play triangle badge bottom-right (Image 1 Step 3)
+            let box_r = Rect::from_center_size(Pos2::new(c.x - 3.0, c.y - 2.0), Vec2::new(56.0, 44.0));
+            p.rect_filled(box_r, Rounding::same(6.0), BG_SUBCARD);
+            p.rect_stroke(box_r, Rounding::same(6.0), Stroke::new(2.2_f32, cream));
+            let xs = [-17.0_f32, -6.0, 5.0, 16.0];
+            let k_y = [-5.0_f32, 4.0, -7.0, 2.0];
+            for i in 0..4 {
+                let sx = box_r.center().x + xs[i];
+                p.line_segment(
+                    [Pos2::new(sx, box_r.top() + 9.0), Pos2::new(sx, box_r.bottom() - 9.0)],
+                    Stroke::new(2.0_f32, soft),
+                );
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(sx, box_r.center().y + k_y[i]), Vec2::new(7.5, 4.0)),
+                    Rounding::same(1.5),
+                    cream,
+                );
+            }
+            let pc = Pos2::new(box_r.right() - 2.0, box_r.bottom() - 2.0);
+            p.circle_filled(pc, 13.0, cream);
+            p.circle_stroke(pc, 14.0, Stroke::new(2.0_f32, BG_CARD));
+            let tri = vec![
+                Pos2::new(pc.x - 3.5, pc.y - 5.2),
+                Pos2::new(pc.x + 5.5, pc.y),
+                Pos2::new(pc.x - 3.5, pc.y + 5.2),
+            ];
+            p.add(Shape::convex_polygon(tri, BG_CARD, Stroke::NONE));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7717,7 +10136,7 @@ pub(crate) fn paint_icon(ui: &mut Ui, icon: VectorIcon, size: Vec2, col: Color32
     draw_vector_icon(ui.painter(), icon, rect, col);
 }
 
-fn draw_vector_icon(p: &egui::Painter, icon: VectorIcon, r: Rect, col: Color32) {
+pub(crate) fn draw_vector_icon(p: &egui::Painter, icon: VectorIcon, r: Rect, col: Color32) {
     let c = r.center();
     let rad = r.width().min(r.height()) * 0.45;
     let stroke = Stroke::new(1.5_f32, col);
@@ -8222,5 +10641,146 @@ mod tests {
         assert!(s.allow_multi_bt, "Recommended defaults must keep multi-Bluetooth enabled");
         assert_eq!(s.rear_delay_ms, 0.0);
         assert_eq!(s.configured_speakers.len(), 2, "Recommended restore must preserve multiple Bluetooth picks");
+    }
+
+    #[test]
+    fn test_first_time_instruction_and_focused_testing_transitions() {
+        let mut s = AppSettings::default();
+        s.device_configured = false;
+        s.seen_instruction_screen = false;
+        s.ask_profile_on_launch = true;
+        // First open shows instruction screen first (not skipped directly to profile picker)
+        assert_eq!(compute_initial_onboarding_visibility(&s), (true, false));
+
+        // After seeing instruction screen & configuring devices, returning open opens profile picker
+        s.seen_instruction_screen = true;
+        s.device_configured = true;
+        assert_eq!(compute_initial_onboarding_visibility(&s), (false, true));
+
+        // Returning open with ask_profile_on_launch off goes straight to Mixer
+        s.ask_profile_on_launch = false;
+        assert_eq!(compute_initial_onboarding_visibility(&s), (false, false));
+
+        // Focused testing hides all other chrome during 30s test AND after test until "Next: Open Mixer"
+        assert!(is_focused_testing_active(true, true, true));
+        assert!(is_focused_testing_active(true, true, false));
+        assert!(is_focused_testing_active(false, false, true));
+        // Once user clicks "Next: Open Mixer" (tab = Listen, focused_test_flow = false, not running)
+        assert!(!is_focused_testing_active(false, false, false));
+        // Direct manual visit to Test & Sync without running 30s test still shows manual pads/tools
+        assert!(!is_focused_testing_active(true, false, false));
+    }
+
+    #[test]
+    fn test_calibrated_override_action_applies_and_unlocks_cleanly() {
+        let mut s = AppSettings::default();
+        s.test_calibration_locked = true;
+        s.latency_mode = "balanced".to_string();
+        s.woofer_crossover_hz = 88.0;
+        apply_routing_preset_to_settings(&mut s, RoutingPresetChoice::FrontOnly);
+        assert_eq!(s.matrix.lap_left.fc, 0.0);
+
+        // Simulates user accepting warning ("Change Anyway")
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::SetLatencyMode("ultra".to_string()),
+            true,
+        );
+        assert!(!s.test_calibration_locked);
+        assert_eq!(s.latency_mode, "ultra");
+
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::SetRoutingPreset(RoutingPresetChoice::Strict51),
+            true,
+        );
+        assert_eq!(s.matrix.lap_left.fc, 1.0);
+        assert_eq!(s.matrix.ext_left.fc, 0.0);
+    }
+
+    #[test]
+    fn test_desired_mode_keeps_live_active_when_test_done_or_cinema_empty() {
+        // TestSync runs "test" only while 30s test, Auto-Sync, or manual pad is active
+        assert_eq!(desired_mode_for_state(NavTab::TestSync, false, true, false, false), "test");
+        assert_eq!(desired_mode_for_state(NavTab::TestSync, false, false, true, false), "test");
+        // Modal solo / Sync Clap keeps engine in "test" while modal is visible
+        assert_eq!(desired_mode_for_state(NavTab::Listen, true, false, true, false), "test");
+        // Once 30s test finishes (idle on results screen), Live loopback resumes automatically
+        assert_eq!(desired_mode_for_state(NavTab::TestSync, false, false, false, false), "live");
+        // Viewing Cinema 5.1 routing cards without a loaded file keeps Live forwarding active
+        assert_eq!(desired_mode_for_state(NavTab::RoutingMedia, false, false, false, false), "live");
+        assert_eq!(desired_mode_for_state(NavTab::RoutingMedia, false, false, false, true), "media");
+        assert_eq!(desired_mode_for_state(NavTab::Channels, false, false, false, false), "live");
+    }
+
+    #[test]
+    fn test_tester_pad_cardspec_supports_mono_all_and_side_surround() {
+        let mut s = AppSettings::default();
+        s.enable_rear = false;
+        let mut t = EngineTelemetry::default();
+        t.active_speakers = vec![ActiveSpeakerStatus {
+            device_id: "bt1".to_string(),
+            device_name: "realme Buds T110".to_string(),
+            role: SpeakerRole::MonoAll,
+            output_bus: OutputBus::Both,
+            is_bluetooth: true,
+            ..Default::default()
+        }];
+
+        assert!(tester_pad_cardspec(&t, &s, 1, "fl").2);
+        assert!(tester_pad_cardspec(&t, &s, 1, "fr").2);
+        assert!(tester_pad_cardspec(&t, &s, 1, "fc").2);
+        assert!(tester_pad_cardspec(&t, &s, 1, "sync").2);
+        assert!(tester_pad_cardspec(&t, &s, 1, "orbit").2);
+
+        // 7.1 SideLeft / SideRight work cleanly even if enable_rear is toggled off
+        t.active_speakers = vec![
+            ActiveSpeakerStatus {
+                device_id: "sl1".to_string(),
+                device_name: "X1".to_string(),
+                role: SpeakerRole::SideLeft,
+                output_bus: OutputBus::Both,
+                is_bluetooth: true,
+                ..Default::default()
+            },
+            ActiveSpeakerStatus {
+                device_id: "sr1".to_string(),
+                device_name: "soundcore P20i".to_string(),
+                role: SpeakerRole::SideRight,
+                output_bus: OutputBus::Both,
+                is_bluetooth: true,
+                ..Default::default()
+            },
+        ];
+        assert!(tester_pad_cardspec(&t, &s, 2, "sl").2);
+        assert!(tester_pad_cardspec(&t, &s, 2, "sr").2);
+    }
+
+    #[test]
+    fn test_set_bt_offset_exact_clamps_and_updates_calibrated_offsets() {
+        let mut s = AppSettings::default();
+        s.test_calibration_locked = true;
+        s.auto_sync_enabled = false;
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::SetBtOffsetExact {
+                bt_id: "bt-earbud-1".to_string(),
+                next_ms: 215.4,
+            },
+            false,
+        );
+        assert!(s.auto_sync_enabled);
+        assert_eq!(s.calibrated_device_offsets_ms.get("bt-earbud-1").copied(), Some(215.4));
+
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::SetBtOffsetExact {
+                bt_id: "bt-earbud-1".to_string(),
+                next_ms: 999.0,
+            },
+            true,
+        );
+        assert!(!s.test_calibration_locked);
+        assert_eq!(s.calibrated_device_offsets_ms.get("bt-earbud-1").copied(), Some(420.0));
     }
 }

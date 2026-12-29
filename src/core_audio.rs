@@ -20,9 +20,9 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
-    IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
-    IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE,
     DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -451,7 +451,12 @@ fn describe_device(dev: &IMMDevice, flow_name: &str, default_id: &str) -> Option
                 if let Ok(fmt_ptr) = ac.GetMixFormat() {
                     if !fmt_ptr.is_null() {
                         let wf = &*fmt_ptr;
-                        info.channels = wf.nChannels as i32;
+                        info.channels = infer_physical_channel_count(
+                            info.is_bluetooth,
+                            wf.nChannels as i32,
+                            &info.name,
+                            &info.bt_profile,
+                        );
                         info.sample_rate = wf.nSamplesPerSec as i32;
                         info.bits_per_sample = wf.wBitsPerSample as i32;
                         CoTaskMemFree(Some(fmt_ptr as *const _));
@@ -640,7 +645,182 @@ pub fn unmute_render_endpoints(device_ids: &[String], min_volume_pct: i32) -> i3
             }
         }
     }
+    changed += restore_own_process_session_volumes(device_ids);
     changed
+}
+
+/// Ensures Windows does not choke `CenterStageAudio.exe`'s own WASAPI session volume
+/// (e.g. a stuck 10% slider in Volume Mixer or Windows Communications -14 dB ducking).
+unsafe fn ensure_client_session_unity(client: &IAudioClient) {
+    if let Ok(sav) = client.GetService::<ISimpleAudioVolume>() {
+        if let Ok(cur) = sav.GetMasterVolume() {
+            if cur < 0.99 {
+                let _ = sav.SetMasterVolume(1.0, &GUID::zeroed());
+            }
+        }
+        if let Ok(muted) = sav.GetMute() {
+            if muted.as_bool() {
+                let _ = sav.SetMute(false, &GUID::zeroed());
+            }
+        }
+    }
+    if let Ok(ctl2) = client.GetService::<IAudioSessionControl2>() {
+        let _ = ctl2.SetDuckingPreference(true);
+    }
+}
+
+/// Restores unity `1.0` volume and unmutes this process's own persisted per-app audio
+/// sessions across active Windows render endpoints (`ISimpleAudioVolume`).
+pub fn restore_own_process_session_volumes(device_ids: &[String]) -> i32 {
+    let _com = ComGuard::enter();
+    let Ok(en) = create_enumerator() else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut fixed = 0;
+
+    for id in device_ids {
+        let Some(dev) = get_device_by_id(&en, id) else { continue; };
+        unsafe {
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue; };
+            let Ok(sess_enum) = mgr.GetSessionEnumerator() else { continue; };
+            let Ok(count) = sess_enum.GetCount() else { continue; };
+            for i in 0..count {
+                let Ok(ctl) = sess_enum.GetSession(i) else { continue; };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue; };
+                let pid_match = ctl2.GetProcessId().map_or(false, |p| p == my_pid);
+                let sid_match = ctl2
+                    .GetSessionIdentifier()
+                    .ok()
+                    .and_then(|pw| {
+                        let s = pwstr_to_string_and_free(pw).to_lowercase();
+                        Some(s.contains("centerstageaudio"))
+                    })
+                    .unwrap_or(false);
+                if !pid_match && !sid_match {
+                    continue;
+                }
+                let _ = ctl2.SetDuckingPreference(true);
+                if let Ok(sav) = ctl.cast::<ISimpleAudioVolume>() {
+                    if sav.GetMute().map_or(false, |m| m.as_bool())
+                        && sav.SetMute(false, &GUID::zeroed()).is_ok()
+                    {
+                        fixed += 1;
+                    }
+                    if sav.GetMasterVolume().map_or(false, |v| v < 0.99)
+                        && sav.SetMasterVolume(1.0, &GUID::zeroed()).is_ok()
+                    {
+                        fixed += 1;
+                    }
+                }
+            }
+        }
+    }
+    fixed
+}
+
+/// Sets the Windows endpoint hardware/mixer volume (`0..=100%`) on a render speaker.
+pub fn set_render_endpoint_volume_pct(device_id: &str, pct: i32) -> Result<(), String> {
+    if device_id.trim().is_empty() {
+        return Err("Empty device ID".to_string());
+    }
+    let _com = ComGuard::enter();
+    let en = create_enumerator().map_err(|e| format!("Enumerator error: {e}"))?;
+    let dev = get_device_by_id(&en, device_id)
+        .ok_or_else(|| "Audio device not found".to_string())?;
+    let scalar = (pct.clamp(0, 100) as f32) / 100.0;
+    unsafe {
+        let ev = dev
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate(IAudioEndpointVolume) failed: {e}"))?;
+        ev.SetMasterVolumeLevelScalar(scalar, &GUID::zeroed())
+            .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Mutes or unmutes a Windows render speaker directly via `IAudioEndpointVolume`.
+pub fn set_render_endpoint_mute(device_id: &str, muted: bool) -> Result<(), String> {
+    if device_id.trim().is_empty() {
+        return Err("Empty device ID".to_string());
+    }
+    let _com = ComGuard::enter();
+    let en = create_enumerator().map_err(|e| format!("Enumerator error: {e}"))?;
+    let dev = get_device_by_id(&en, device_id)
+        .ok_or_else(|| "Audio device not found".to_string())?;
+    unsafe {
+        let ev = dev
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate(IAudioEndpointVolume) failed: {e}"))?;
+        ev.SetMute(muted, &GUID::zeroed())
+            .map_err(|e| format!("SetMute failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Checks active Windows render endpoints for non-CenterStage audio playback (e.g. Chrome/YouTube)
+/// so the UI can surface which Windows output is currently carrying system audio during testing.
+pub fn find_other_process_active_render_device(devs: &[AudioDeviceInfo]) -> Option<(String, String)> {
+    let self_pid = std::process::id();
+    let _com = ComGuard::enter();
+    let en = create_enumerator().ok()?;
+
+    // Prioritize non-default / active render endpoints with real meter signal from another app
+    let mut active_session_fallback: Option<(String, String)> = None;
+    for d in devs.iter().filter(|d| d.flow == "render" && d.is_active()) {
+        let Some(dev) = get_device_by_id(&en, &d.id) else {
+            continue;
+        };
+        unsafe {
+            let mut has_other_active_sess = false;
+            if let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                if let Ok(se) = mgr.GetSessionEnumerator() {
+                    let cnt = se.GetCount().unwrap_or(0);
+                    for si in 0..cnt {
+                        let Ok(sc) = se.GetSession(si) else { continue; };
+                        let Ok(state) = sc.GetState() else { continue; };
+                        if state.0 != 1 {
+                            continue;
+                        }
+                        let pid = sc
+                            .cast::<IAudioSessionControl2>()
+                            .ok()
+                            .and_then(|c| c.GetProcessId().ok())
+                            .unwrap_or(0);
+                        if pid == 0 || pid == self_pid {
+                            continue;
+                        }
+                        let not_muted = sc
+                            .cast::<ISimpleAudioVolume>()
+                            .ok()
+                            .map(|v| {
+                                let m = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                                let mv = v.GetMasterVolume().unwrap_or(1.0);
+                                !m && mv > 0.01
+                            })
+                            .unwrap_or(true);
+                        if not_muted {
+                            has_other_active_sess = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !has_other_active_sess {
+                continue;
+            }
+            let peak = meter_service(&dev)
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0);
+            if peak > 0.0004 {
+                return Some((d.id.clone(), d.name.clone()));
+            }
+            if active_session_fallback.is_none() {
+                active_session_fallback = Some((d.id.clone(), d.name.clone()));
+            }
+        }
+    }
+    active_session_fallback
 }
 
 pub fn make_float_stereo_format(sample_rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
@@ -766,6 +946,33 @@ pub fn endpoint_name_is_bluetooth(name: &str) -> bool {
         || lower.contains("wireless")
 }
 
+/// Returns true for virtual/loopback software endpoints that should never appear as physical speakers.
+pub fn is_virtual_audio_name(lower: &str) -> bool {
+    lower.contains("steam streaming")
+        || lower.contains("oculus")
+        || lower.contains("virtual")
+        || lower.contains("vb-audio")
+        || lower.contains("voicemeeter")
+        || lower.contains("cable input")
+        || lower.contains("cable output")
+        || lower.contains("hi-fi cable")
+}
+
+/// Returns true when an endpoint belongs to an installable general virtual audio bridge driver
+/// (e.g. VB-Audio Virtual Cable, Hi-Fi Cable, Voicemeeter), excluding VR/game-streaming sinks.
+pub fn is_virtual_audio_bridge_candidate(lower: &str) -> bool {
+    let bridge = lower.contains("vb-audio")
+        || lower.contains("cable input")
+        || lower.contains("cable output")
+        || lower.contains("hi-fi cable")
+        || lower.contains("voicemeeter")
+        || lower.contains("virtual");
+    bridge
+        && !lower.contains("steam streaming")
+        && !lower.contains("oculus")
+        && !lower.contains("hands-free")
+}
+
 pub fn open_low_latency_render_device(
     en: &IMMDeviceEnumerator,
     dev_id: &str,
@@ -867,6 +1074,7 @@ pub fn open_low_latency_render_device_res(
                                             if let (Ok(buf_frames), Some(render)) =
                                                 (client.GetBufferSize(), render_service(&client))
                                             {
+                                                ensure_client_session_unity(&client);
                                                 let stream_lat_ms = client
                                                     .GetStreamLatency()
                                                     .map(|h| (h as f64) / 10_000.0)
@@ -996,6 +1204,7 @@ pub fn open_low_latency_render_device_res(
                 last_err = "GetService(IAudioRenderClient) failed".to_string();
                 continue;
             };
+            ensure_client_session_unity(&client);
             let mut def_p_hns = 100_000i64;
             let mut min_p_hns = 100_000i64;
             let _ = client.GetDevicePeriod(Some(&mut def_p_hns), Some(&mut min_p_hns));
@@ -1176,6 +1385,83 @@ impl Drop for AudioDeviceWatcher {
     }
 }
 
+/// Extracts the inner device model name from Windows wrappers like `"Headphones (X1)"`
+/// so generic OS prefixes never trick stereo detection into calling mono BT cubes 2-ch.
+fn extract_device_product_token(name: &str) -> String {
+    let trimmed = name.trim();
+    if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
+        if close > open + 1 {
+            let inner = trimmed[open + 1..close].trim();
+            if !inner.is_empty() {
+                return inner.to_lowercase();
+            }
+        }
+    }
+    trimmed.to_lowercase()
+}
+
+/// Scans physical speaker channel count accurately: Windows forces every Bluetooth A2DP sink to
+/// report `nChannels = 2`, even for single-speaker mono BT cubes like `X1` / `BT SPEAKER`.
+pub fn infer_physical_channel_count(
+    is_bluetooth: bool,
+    raw_channels: i32,
+    name: &str,
+    bt_profile: &str,
+) -> i32 {
+    let ch = raw_channels.max(1);
+    if !is_bluetooth || ch <= 1 || ch >= 6 {
+        return ch;
+    }
+    if bt_profile.to_ascii_uppercase().contains("HFP") {
+        return 1;
+    }
+    let product = extract_device_product_token(name);
+    let stereo_bt_signatures = [
+        "earbud",
+        "earphone",
+        "airpod",
+        "pods",
+        "buds",
+        "airdopes",
+        "tws",
+        "neckband",
+        "headset",
+        "headphone",
+        "over-ear",
+        "on-ear",
+        "in-ear",
+        "soundbar",
+        "wh-1000",
+        "wf-1000",
+        "wh-ch",
+        "qc35",
+        "qc45",
+        "quietcomfort",
+        "beats",
+        "studio3",
+        "solo3",
+        "solo4",
+        "soundcore r",
+        "soundcore p",
+        "soundcore q",
+        "r50i",
+        "p20i",
+        "space one",
+        "liberty",
+        "stereo",
+        "2.0",
+        "boombox",
+        "xtreme",
+        "motion boom",
+        "motion+",
+    ];
+    if stereo_bt_signatures.iter().any(|kw| product.contains(kw)) {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1497,26 @@ mod tests {
             classify_bt_from_metadata(realtek_wired, "Headphones (Realtek(R) Audio)"),
             (false, "")
         );
+    }
+
+    #[test]
+    fn test_infer_physical_channel_count_detects_mono_bt_cubes_vs_stereo() {
+        // Realtek built-in laptop speakers report 2 real channels
+        assert_eq!(infer_physical_channel_count(false, 2, "Speakers (Realtek(R) Audio)", ""), 2);
+        // Single-driver portable BT speakers (Windows wraps in "Headphones (...)") scan as 1-ch Mono
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (X1)", "A2DP Stereo"), 1);
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (BT SPEAKER)", "A2DP Stereo"), 1);
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (TR-SP912)", "A2DP Stereo"), 1);
+        assert_eq!(infer_physical_channel_count(true, 2, "Headset (X1 Hands-Free)", "HFP Hands-Free"), 1);
+        // True stereo BT earbuds / over-ear headphones stay 2-ch Stereo
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (boAt Airdopes 161)", "A2DP Stereo"), 2);
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (soundcore R50i NC)", "A2DP Stereo"), 2);
+        assert_eq!(infer_physical_channel_count(true, 2, "Headphones (WH-1000XM5 Stereo)", "A2DP Stereo"), 2);
+
+        // Session volume restore guard safely handles empty or missing IDs
+        assert_eq!(restore_own_process_session_volumes(&[]), 0);
+        assert_eq!(restore_own_process_session_volumes(&["nonexistent-id".to_string()]), 0);
+        assert!(set_render_endpoint_volume_pct("", 50).is_err());
+        assert!(set_render_endpoint_mute("", true).is_err());
     }
 }

@@ -14,10 +14,12 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 
 use crate::core_audio::{
-    capture_service, create_enumerator, get_device_by_id, is_float_format, list_all_devices,
+    capture_service, create_enumerator, get_default_render_endpoint_id, get_device_by_id,
+    is_float_format, is_virtual_audio_bridge_candidate, is_virtual_audio_name, list_all_devices,
     meter_service, open_default_mic_capture, open_low_latency_render_device,
-    open_low_latency_render_device_res, share_mode_shared, stream_flag_loopback,
-    AudioDeviceWatcher, ComGuard, OpenedRenderClient, ProAudioGuard,
+    open_low_latency_render_device_res, set_default_render_endpoint, share_mode_shared,
+    stream_flag_loopback, unmute_render_endpoints, AudioDeviceWatcher, ComGuard,
+    OpenedRenderClient, ProAudioGuard,
 };
 use crate::dsp::{
     db_to_linear, mix_channel, soft_limit, CenterExtractor, CleanPeakLimiter, FadeRamp,
@@ -26,9 +28,10 @@ use crate::dsp::{
 };
 use crate::media_decoder::MediaDecoder;
 use crate::models::{
-    ActiveSpeakerStatus, AppSettings, AudioDeviceInfo, AutoSyncStatus, AutoSyncStep,
-    ConfiguredSpeakerPick, EngineTelemetry, LayoutProfile, MediaState, OutputBus, SpeakerRole,
-    Test30sAdjustment, Test30sChannelResult, Test30sLatencyRound, Test30sStatus, TesterState,
+    apply_scanned_device_channels, ActiveSpeakerStatus, AppSettings, AudioDeviceInfo, AutoSyncStatus,
+    AutoSyncStep, ConfiguredSpeakerPick, EngineTelemetry, LayoutProfile, MediaState, OutputBus,
+    SpeakerRole, Test30sAdjustment, Test30sChannelResult, Test30sLatencyRound, Test30sStatus,
+    TesterState, VirtualBridgeCableInfo,
 };
 
 const TARGET_SAMPLE_RATE: i32 = 48000;
@@ -189,10 +192,6 @@ impl SyncedEndpointOutput {
 
     fn drift_ppm(&self) -> f64 {
         self.applied_trim * 1_000_000.0
-    }
-
-    fn open(&mut self, en: &IMMDeviceEnumerator, dev_id: &str, latency_mode: &str, src_sr: i32) -> bool {
-        self.open_res(en, dev_id, latency_mode, src_sr).is_ok()
     }
 
     fn open_res(
@@ -884,9 +883,9 @@ fn compute_live_cap_bt_floor_ms(
 }
 
 /// Returns `Some(bt_device_id)` when Live loopback mode should route Windows system audio to
-/// Bluetooth FIRST (and delay wired/laptop speakers to match), and `None` when BT has
-/// specialized surround/sub/center roles (where sending full Windows stereo straight to BT
-/// would pollute isolated channels).
+/// the slowest full-range Bluetooth speaker FIRST (and delay wired/faster BT speakers to match),
+/// and `None` when BT only serves specialized surround/sub/center roles (where sending full Windows
+/// stereo straight to BT would pollute isolated channels).
 fn bt_first_live_default_target(
     s: &AppSettings,
     targets: &[ResolvedSpeakerTarget],
@@ -895,9 +894,6 @@ fn bt_first_live_default_target(
         return None;
     }
     let has_fast_wired = targets.iter().any(|t| !t.is_bluetooth);
-    if !has_fast_wired {
-        return None;
-    }
     let mut bt_ids: Vec<String> = Vec::new();
     for t in targets {
         if t.is_bluetooth
@@ -908,7 +904,8 @@ fn bt_first_live_default_target(
         }
     }
     // Only safe when a BT endpoint exclusively carries full-range roles (MonoAll / MirrorAll / FrontLR)
-    for bt_id in bt_ids {
+    let mut full_range_cands: Vec<(String, i64, usize)> = Vec::new();
+    for (idx, bt_id) in bt_ids.into_iter().enumerate() {
         let mut has_full_range = false;
         let mut has_isolated_role = false;
         for t in targets.iter().filter(|t| t.device_id.eq_ignore_ascii_case(&bt_id)) {
@@ -922,10 +919,74 @@ fn bt_first_live_default_target(
             }
         }
         if has_full_range && !has_isolated_role {
-            return Some(bt_id);
+            let cal_tenths = lookup_calibrated_offset(&s.calibrated_device_offsets_ms, &bt_id)
+                .map(|ms| (ms * 10.0).round() as i64)
+                .unwrap_or(0);
+            full_range_cands.push((bt_id, cal_tenths, idx));
         }
     }
-    None
+    if full_range_cands.is_empty() || (!has_fast_wired && full_range_cands.len() < 2) {
+        return None;
+    }
+    // Pick the SLOWEST Bluetooth speaker (highest calibrated offset ms); break ties by target order
+    full_range_cands
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+        .map(|(id, _, _)| id)
+}
+
+/// Builds actionable live-loopback warning text when Windows direct output either leaks the opposite
+/// channel into an isolated speaker (e.g. `FrontRight` / `Center` without Virtual Master Bridge)
+/// or hits a fast wired speaker before Bluetooth.
+#[allow(clippy::too_many_arguments)]
+pub fn build_live_loopback_isolation_note(
+    is_loopback: bool,
+    virtual_bridge_active: bool,
+    virtual_bridge_installed: bool,
+    cap_id: &str,
+    cap_name: &str,
+    cap_is_bt: bool,
+    targets: &[ResolvedSpeakerTarget],
+    primary_device_id: &str,
+    any_bt_active: bool,
+    bt_default_tip_name: &str,
+) -> String {
+    if !is_loopback || virtual_bridge_active || cap_id.is_empty() {
+        return String::new();
+    }
+    let cap_targets: Vec<&ResolvedSpeakerTarget> = targets
+        .iter()
+        .filter(|t| t.device_id.eq_ignore_ascii_case(cap_id))
+        .collect();
+    let cap_has_full_range = cap_targets.iter().any(|t| {
+        matches!(t.role, SpeakerRole::MonoAll | SpeakerRole::MirrorAll)
+            || (t.role == SpeakerRole::FrontLR && t.output_bus == OutputBus::Both)
+    }) || (cap_targets.iter().any(|t| t.role == SpeakerRole::FrontLeft)
+        && cap_targets.iter().any(|t| t.role == SpeakerRole::FrontRight));
+    let cap_is_isolated_only = !cap_targets.is_empty() && !cap_has_full_range;
+
+    if cap_is_isolated_only {
+        if virtual_bridge_installed {
+            return format!(
+                "Browser Audio Note: Windows sends full Stereo to \"{cap_name}\", so opposite L/R can leak in browsers. Click Enable Virtual Master or use Cinema 5.1 for 0% leak."
+            );
+        }
+        return format!(
+            "Browser Audio Note: Windows plays full Stereo directly to \"{cap_name}\", so ~25% of Left can leak there in YouTube/Chrome. For 0% leak: use Cinema 5.1, put your laptop speaker on L+R and {cap_name} on Center, or install VB-Cable."
+        );
+    }
+
+    if !cap_is_bt
+        && any_bt_active
+        && cap_targets.iter().any(|tg| {
+            !tg.is_bluetooth && !tg.device_id.eq_ignore_ascii_case(primary_device_id)
+        })
+    {
+        return format!(
+            "BT-first sync tip: Windows is playing to \"{cap_name}\" first, so Bluetooth lags behind it. Click Sound Output and pick \"{bt_default_tip_name}\" so audio hits Bluetooth FIRST and CenterStage delays your laptop speaker to match — or use 5.1 / Media!"
+        );
+    }
+    String::new()
 }
 
 fn estimated_extra_hw_ms(
@@ -1022,25 +1083,6 @@ pub fn compute_channel_alignment(
         .max(plan.applied_rear_right_ms)
         .max(plan.applied_woofer_ms);
     plan
-}
-
-fn format_sync_note(plan: &ChannelAlignmentPlan, wired_fast_ms: f64) -> String {
-    if plan.bt_bypass_active {
-        format!(
-            "Wired-only ultra-low latency active (~{:.0} ms) — Bluetooth compensation bypassed",
-            wired_fast_ms.max(0.0)
-        )
-    } else if plan.calibrated_rear {
-        format!(
-            "Calibrated Bluetooth floor (~{:.0} ms) — wired speakers aligned to match",
-            plan.min_floor_delay_ms
-        )
-    } else {
-        format!(
-            "Bluetooth sets ~{:.0} ms minimum floor — disconnecting or muting it restores instant wired latency",
-            plan.min_floor_delay_ms
-        )
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1193,7 +1235,14 @@ fn resolve_targets_from_settings(
     devs: &[AudioDeviceInfo],
     solo_dev_id: &str,
 ) -> (ResolvedEndpoints, Vec<ResolvedSpeakerTarget>) {
-    let mut ep = ResolvedEndpoints::default();
+    let ep = ResolvedEndpoints::default();
+    let mut ep = ep;
+    let virtual_cable = detect_virtual_bridge_cable(devs);
+    ep.virtual_bridge_installed = virtual_cable.is_some();
+    ep.virtual_bridge_driver = virtual_cable
+        .as_ref()
+        .map(|c| c.driver_label.clone())
+        .unwrap_or_default();
     let mut targets: Vec<ResolvedSpeakerTarget> = Vec::new();
 
     let already_used = |list: &[ResolvedSpeakerTarget], id: &str| -> bool {
@@ -1423,16 +1472,23 @@ fn resolve_targets_from_settings(
         }
     }
 
-    // Ensure a solo test target from Configure Device is always openable in test mode
-    if !solo_dev_id.is_empty() && !already_used(&targets, solo_dev_id) {
-        if let Some(d) = find_by_id(devs, solo_dev_id, Some("render")) {
-            targets.push(ResolvedSpeakerTarget {
+    // When testing a single speaker via ▶ Test, isolate strictly to that device so other saved
+    // Bluetooth endpoints never steal the Windows Bluetooth A2DP stream slot and silence it.
+    if !solo_dev_id.is_empty() {
+        let solo_existing = targets
+            .iter()
+            .find(|t| t.device_id.eq_ignore_ascii_case(solo_dev_id))
+            .cloned();
+        if let Some(t) = solo_existing {
+            targets = vec![t];
+        } else if let Some(d) = find_by_id(devs, solo_dev_id, Some("render")) {
+            targets = vec![ResolvedSpeakerTarget {
                 device_id: d.id,
                 device_name: d.name,
                 role: SpeakerRole::FrontLR,
                 output_bus: OutputBus::Both,
                 is_bluetooth: d.is_bluetooth,
-            });
+            }];
         }
     }
 
@@ -1506,24 +1562,33 @@ fn resolve_targets_from_settings(
 
     if !s.capture_device_id.is_empty() {
         if let Some(cap) = find_by_id(devs, &s.capture_device_id, None) {
-            ep.cap_id = cap.id;
+            ep.cap_id = cap.id.clone();
             ep.cap_name = if cap.flow == "render" {
                 format!("{} (Loopback)", cap.name)
             } else {
-                cap.name
+                cap.name.clone()
             };
+            ep.virtual_bridge_active = is_virtual_audio_bridge_candidate(&cap.name.to_lowercase());
         }
     }
-    // Auto capture fallback: prefer Windows default if it is a Bluetooth speaker (lets CenterStage delay fast wired speakers to match!),
+    if ep.cap_id.is_empty() && s.virtual_master_output {
+        if let Some(ref cable) = virtual_cable {
+            ep.cap_id = cable.render_id.clone();
+            ep.cap_name = format!("{} (Virtual Master)", cable.render_name);
+            ep.virtual_bridge_active = true;
+        } else {
+            ep.virtual_bridge_warning = "Virtual Master Output Bridge is enabled, but no signed virtual cable (e.g. VB-Audio Virtual Cable) was detected — running standard zero-driver Live mode.".to_string();
+        }
+    }
+    // Auto capture fallback: prefer Windows default if it is a Bluetooth speaker (captures system/browser audio
+    // even when a newly paired headset auto-took Windows Default, and lets CenterStage align wired speakers to match!),
     // else wired Front loopback -> Windows default render -> active BT/render target.
     if ep.cap_id.is_empty() {
         if let Some(def_bt) = find_by_hint(devs, "render", |d| {
             d.is_default && d.is_bluetooth && is_clean_render_speaker(d)
         }) {
-            if targets.iter().any(|t| t.device_id.eq_ignore_ascii_case(&def_bt.id)) {
-                ep.cap_id = def_bt.id;
-                ep.cap_name = format!("{} (Loopback)", def_bt.name);
-            }
+            ep.cap_id = def_bt.id;
+            ep.cap_name = format!("{} (Loopback)", def_bt.name);
         }
     }
     if ep.cap_id.is_empty() {
@@ -1732,6 +1797,69 @@ fn role_is_enabled_unmuted_for(
     }
 }
 
+pub fn filter_targets_for_discrete_test_channel(
+    targets: &[ResolvedSpeakerTarget],
+    tester_playing: bool,
+    ch: &str,
+) -> Vec<ResolvedSpeakerTarget> {
+    if !tester_playing {
+        return targets.to_vec();
+    }
+    let matches_ch = |role: SpeakerRole| -> bool {
+        match ch {
+            "fl" => matches!(
+                role,
+                SpeakerRole::FrontLeft | SpeakerRole::FrontLR | SpeakerRole::MirrorAll | SpeakerRole::MonoAll
+            ),
+            "fr" => matches!(
+                role,
+                SpeakerRole::FrontRight | SpeakerRole::FrontLR | SpeakerRole::MirrorAll | SpeakerRole::MonoAll
+            ),
+            "fc" => matches!(role, SpeakerRole::Center | SpeakerRole::MirrorAll | SpeakerRole::MonoAll),
+            "sl" => matches!(
+                role,
+                SpeakerRole::RearLeft | SpeakerRole::SideLeft | SpeakerRole::MirrorAll | SpeakerRole::MonoAll
+            ),
+            "sr" => matches!(
+                role,
+                SpeakerRole::RearRight | SpeakerRole::SideRight | SpeakerRole::MirrorAll | SpeakerRole::MonoAll
+            ),
+            "lfe" => matches!(role, SpeakerRole::Subwoofer | SpeakerRole::MirrorAll | SpeakerRole::MonoAll),
+            "rear" => matches!(
+                role,
+                SpeakerRole::RearLeft
+                    | SpeakerRole::RearRight
+                    | SpeakerRole::SideLeft
+                    | SpeakerRole::SideRight
+                    | SpeakerRole::MirrorAll
+                    | SpeakerRole::MonoAll
+            ),
+            "wired_stereo" => matches!(
+                role,
+                SpeakerRole::FrontLeft | SpeakerRole::FrontRight | SpeakerRole::FrontLR
+            ),
+            _ => true,
+        }
+    };
+    if !matches!(ch, "fl" | "fr" | "fc" | "sl" | "sr" | "lfe" | "rear" | "wired_stereo") {
+        return targets.to_vec();
+    }
+    let filtered: Vec<ResolvedSpeakerTarget> = targets
+        .iter()
+        .filter(|t| matches_ch(t.role))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        targets.to_vec()
+    } else {
+        filtered
+    }
+}
+
+fn is_discrete_test_channel(ch: &str) -> bool {
+    matches!(ch, "fl" | "fr" | "fc" | "sl" | "sr" | "lfe" | "rear" | "wired_stereo")
+}
+
 struct PendingBtSnapshot {
     pending: bool,
     rear_id: String,
@@ -1813,6 +1941,7 @@ pub struct AudioRouter {
     devices_changed: Arc<AtomicBool>,
     ui_devices_changed: Arc<AtomicBool>,
     calibration_active: Arc<AtomicBool>,
+    calibration_worker_idle: Arc<AtomicBool>,
     test30_cancel: Arc<AtomicBool>,
     tester_epoch: Arc<AtomicU64>,
     media_epoch: Arc<AtomicU64>,
@@ -1820,6 +1949,7 @@ pub struct AudioRouter {
     bt_rear_right_ready: Arc<AtomicBool>,
     bt_woofer_ready: Arc<AtomicBool>,
     saved_prev_default_render_id: Mutex<Option<String>>,
+    external_audio_probe: Mutex<(Instant, String, String)>,
     threads: Mutex<(Option<JoinHandle<()>>, Option<JoinHandle<()>>)>,
     _device_watcher: AudioDeviceWatcher,
 }
@@ -1862,6 +1992,7 @@ impl AudioRouter {
             devices_changed,
             ui_devices_changed,
             calibration_active: Arc::new(AtomicBool::new(false)),
+            calibration_worker_idle: Arc::new(AtomicBool::new(false)),
             test30_cancel: Arc::new(AtomicBool::new(false)),
             tester_epoch: Arc::new(AtomicU64::new(0)),
             media_epoch: Arc::new(AtomicU64::new(0)),
@@ -1869,6 +2000,7 @@ impl AudioRouter {
             bt_rear_right_ready: Arc::new(AtomicBool::new(false)),
             bt_woofer_ready: Arc::new(AtomicBool::new(false)),
             saved_prev_default_render_id: Mutex::new(None),
+            external_audio_probe: Mutex::new((Instant::now() - Duration::from_secs(10), String::new(), String::new())),
             threads: Mutex::new((None, None)),
             _device_watcher,
         });
@@ -1955,8 +2087,9 @@ impl AudioRouter {
     }
 
     pub fn refresh_devices(&self) -> Vec<AudioDeviceInfo> {
-        let (list, def_id) = list_all_devices();
+        let (mut list, def_id) = list_all_devices();
         let mut g = self.shared.lock().unwrap();
+        apply_scanned_device_channels(&mut list, &g.settings.scanned_device_channels);
         g.cached_devices = list.clone();
         g._default_render_id = def_id;
         list
@@ -1979,8 +2112,14 @@ impl AudioRouter {
             || prev.strict_sub_only != incoming.strict_sub_only
             || prev.allow_multi_bt != incoming.allow_multi_bt
             || prev.latency_mode != incoming.latency_mode
+            || prev.virtual_master_output != incoming.virtual_master_output
             || prev.configured_speakers != incoming.configured_speakers;
+        let ch_changed = prev.scanned_device_channels != incoming.scanned_device_channels;
         g.settings = incoming;
+        if ch_changed {
+            let overrides = g.settings.scanned_device_channels.clone();
+            apply_scanned_device_channels(&mut g.cached_devices, &overrides);
+        }
         if need_reopen {
             g.adapter_blocked_bt_ids.clear();
             self.devices_changed.store(true, Ordering::Relaxed);
@@ -2018,6 +2157,8 @@ impl AudioRouter {
         {
             let mut g = self.shared.lock().unwrap();
             let had_solo = !g.solo_test_device_id.is_empty();
+            let prev_playing = g.tester_playing;
+            let prev_ch = g.tester_channel.clone();
             g.solo_test_device_id.clear();
             g.tester_channel = ch.to_string();
             g.tester_pan = pan.clamp(-1.0, 1.0) as f32;
@@ -2025,12 +2166,14 @@ impl AudioRouter {
             g.tester_playing = active;
             if active || had_solo {
                 self.tester_epoch.fetch_add(1, Ordering::Relaxed);
-                if g.mode != "test" && active {
+                let ch_scope_changed = prev_playing != active
+                    || ((is_discrete_test_channel(&prev_ch) || is_discrete_test_channel(ch)) && prev_ch != ch);
+                if (g.mode != "test" && active) || had_solo || ch_scope_changed {
                     g.mode = "test".to_string();
                     switch_to_test = true;
-                } else if had_solo {
-                    switch_to_test = true;
                 }
+            } else if prev_playing && !active && is_discrete_test_channel(&prev_ch) {
+                switch_to_test = true;
             }
         }
         if active {
@@ -2337,35 +2480,48 @@ impl AudioRouter {
         s: &AppSettings,
     ) -> (ResolvedEndpoints, Vec<ResolvedSpeakerTarget>) {
         let devs = self.refresh_devices();
-        let solo = self.shared.lock().unwrap().solo_test_device_id.clone();
-        resolve_targets_from_settings(s, &devs, &solo)
+        let (solo, mode, t_playing, t_ch) = {
+            let g = self.shared.lock().unwrap();
+            (
+                g.solo_test_device_id.clone(),
+                g.mode.clone(),
+                g.tester_playing,
+                g.tester_channel.clone(),
+            )
+        };
+        let (ep, targets) = resolve_targets_from_settings(s, &devs, &solo);
+        if mode == "test" && solo.is_empty() {
+            (ep, filter_targets_for_discrete_test_channel(&targets, t_playing, &t_ch))
+        } else {
+            (ep, targets)
+        }
+    }
+
+    fn probe_external_audio_source(&self) -> (String, String) {
+        let mut guard = self.external_audio_probe.lock().unwrap();
+        if guard.0.elapsed() < Duration::from_millis(1400) {
+            return (guard.1.clone(), guard.2.clone());
+        }
+        let devs = self.shared.lock().unwrap().cached_devices.clone();
+        let hit = crate::core_audio::find_other_process_active_render_device(&devs).unwrap_or_default();
+        *guard = (Instant::now(), hit.0.clone(), hit.1.clone());
+        hit
+    }
+
+    fn wait_for_worker_idle(&self, timeout_ms: u64) {
+        let start = Instant::now();
+        while self.running.load(Ordering::Relaxed)
+            && !self.stop_requested.load(Ordering::Relaxed)
+            && !self.calibration_worker_idle.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_millis(timeout_ms)
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
     }
 
     fn build_windows_mute_warning(&self, ids: &[&str]) -> String {
         let devs = self.shared.lock().unwrap().cached_devices.clone();
-        let mut probs = Vec::new();
-        for id in ids {
-            if id.is_empty() {
-                continue;
-            }
-            if let Some(d) = find_by_id(&devs, id, Some("render")) {
-                if d.win_muted || d.win_volume_pct < 40 {
-                    if d.win_muted {
-                        probs.push(format!("{} (Muted)", d.name));
-                    } else {
-                        probs.push(format!("{} ({}% low vol)", d.name, d.win_volume_pct));
-                    }
-                }
-            }
-        }
-        if probs.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "Windows audio is muted/low on: {}. Unmute in Windows Sound Mixer (or click Unmute in Windows).",
-                probs.join(", ")
-            )
-        }
+        format_windows_mute_warning_for_devices(&devs, ids)
     }
 
     fn restore_windows_default_render_if_saved(&self) {
@@ -2392,16 +2548,49 @@ impl AudioRouter {
             }
             return false;
         }
+        let cached_devs = self.shared.lock().unwrap().cached_devices.clone();
+        let is_virtual_id = |id: &str| -> bool {
+            !id.is_empty()
+                && cached_devs
+                    .iter()
+                    .any(|d| d.id.eq_ignore_ascii_case(id) && is_virtual_audio_name(&d.name.to_lowercase()))
+        };
+        if s.virtual_master_output {
+            if let Some(cable) = detect_virtual_bridge_cable(&cached_devs) {
+                let cur_def = get_default_render_endpoint_id();
+                {
+                    let mut guard = self.saved_prev_default_render_id.lock().unwrap();
+                    if !cur_def.is_empty() && !is_virtual_id(&cur_def) {
+                        *guard = Some(cur_def.clone());
+                    } else if guard.is_none()
+                        && !s.virtual_master_prev_default_id.is_empty()
+                        && !is_virtual_id(&s.virtual_master_prev_default_id)
+                        && find_by_id(&cached_devs, &s.virtual_master_prev_default_id, Some("render"))
+                            .map_or(false, |d| d.is_active())
+                    {
+                        *guard = Some(s.virtual_master_prev_default_id.clone());
+                    }
+                }
+                if cur_def.is_empty() || !cur_def.eq_ignore_ascii_case(&cable.render_id) {
+                    if set_default_render_endpoint(&cable.render_id).is_ok() {
+                        unmute_render_endpoints(&[cable.render_id.clone()], 85);
+                        thread::sleep(Duration::from_millis(180));
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
         if let Some(bt_id) = bt_first_live_default_target(s, targets) {
-            let cur_def = crate::core_audio::get_default_render_endpoint_id();
+            let cur_def = get_default_render_endpoint_id();
             if !cur_def.is_empty() && !cur_def.eq_ignore_ascii_case(&bt_id) {
                 {
                     let mut guard = self.saved_prev_default_render_id.lock().unwrap();
-                    if guard.is_none() {
+                    if guard.is_none() && !is_virtual_id(&cur_def) {
                         *guard = Some(cur_def);
                     }
                 }
-                if crate::core_audio::set_default_render_endpoint(&bt_id).is_ok() {
+                if set_default_render_endpoint(&bt_id).is_ok() {
                     thread::sleep(Duration::from_millis(180));
                     return true;
                 }
@@ -2425,9 +2614,11 @@ impl AudioRouter {
 
         while !self.stop_requested.load(Ordering::Relaxed) {
             if self.calibration_active.load(Ordering::Relaxed) {
+                self.calibration_worker_idle.store(true, Ordering::Release);
                 thread::sleep(Duration::from_millis(25));
                 continue;
             }
+            self.calibration_worker_idle.store(false, Ordering::Release);
             self.devices_changed.store(false, Ordering::Relaxed);
             let (s, mode) = {
                 let g = self.shared.lock().unwrap();
@@ -2443,6 +2634,7 @@ impl AudioRouter {
 
             if targets.is_empty() {
                 let ms = build_media_state(&self.media.lock().unwrap());
+                let (ext_aud_id, ext_aud_name) = self.probe_external_audio_source();
                 {
                     let mut g = self.shared.lock().unwrap();
                     let mut t = EngineTelemetry::default();
@@ -2450,6 +2642,12 @@ impl AudioRouter {
                     t.mode = mode;
                     t.status = "Waiting · No Speakers Connected".to_string();
                     t.sample_rate = TARGET_SAMPLE_RATE;
+                    t.active_external_audio_dev_id = ext_aud_id;
+                    t.active_external_audio_dev_name = ext_aud_name;
+                    t.virtual_bridge_installed = ep.virtual_bridge_installed;
+                    t.virtual_bridge_driver = ep.virtual_bridge_driver.clone();
+                    t.virtual_bridge_active = ep.virtual_bridge_active;
+                    t.warning = ep.virtual_bridge_warning.clone();
                     t.media = ms;
                     t.tester = TesterState {
                         active: g.mode == "test",
@@ -2470,16 +2668,7 @@ impl AudioRouter {
             }
 
             let res = if mode == "live" {
-                let cap_lower = ep.cap_name.to_lowercase();
-                let is_virtual = ep.cap_id.contains("{0.0.1.")
-                    && (cap_lower.contains("cable")
-                        || cap_lower.contains("voicemeeter")
-                        || cap_lower.contains("virtual"));
-                if is_virtual {
-                    self.run_virtual_bridge_4ch(&ep, &mut rt)
-                } else {
-                    self.run_live_loopback(&ep, &targets, &mut rt)
-                }
+                self.run_live_loopback(&ep, &targets, &mut rt)
             } else {
                 self.run_dual_split(&mode, &ep, &targets, &mut rt)
             };
@@ -2496,6 +2685,10 @@ impl AudioRouter {
                 t.mode = mode;
                 t.status = "Reconnecting".to_string();
                 t.error = err;
+                t.warning = ep.virtual_bridge_warning.clone();
+                t.virtual_bridge_installed = ep.virtual_bridge_installed;
+                t.virtual_bridge_driver = ep.virtual_bridge_driver.clone();
+                t.virtual_bridge_active = ep.virtual_bridge_active;
                 t.capture_device_name = ep.cap_name;
                 t.external_device_name = ep.ext_name;
                 t.center_device_name = ep.lap_name;
@@ -2675,6 +2868,7 @@ impl AudioRouter {
                     row.level = sm_lvl;
                 }
                 let ms = build_media_state(&self.media.lock().unwrap());
+                let (ext_aud_id, ext_aud_name) = self.probe_external_audio_source();
                 {
                     let mut g = self.shared.lock().unwrap();
                     let mut t = EngineTelemetry::default();
@@ -2682,6 +2876,8 @@ impl AudioRouter {
                     t.mode = "live".to_string();
                     t.sample_rate = TARGET_SAMPLE_RATE;
                     t.signal_detected = sm_lvl > 0.002;
+                    t.active_external_audio_dev_id = ext_aud_id;
+                    t.active_external_audio_dev_name = ext_aud_name;
                     t.status = format!("Running · {} Active", spk_rows.len());
                     t.sync_note = "Playing directly through Windows default output".to_string();
                     t.capture_device_name = ep.cap_name.clone();
@@ -2705,6 +2901,10 @@ impl AudioRouter {
                     t.any_bt_active = spk_rows.iter().any(|s| s.is_bluetooth);
                     t.bt_bypass_active = !t.any_bt_active;
                     t.active_speakers = spk_rows;
+                    t.virtual_bridge_installed = ep.virtual_bridge_installed;
+                    t.virtual_bridge_driver = ep.virtual_bridge_driver.clone();
+                    t.virtual_bridge_active = ep.virtual_bridge_active;
+                    t.warning = ep.virtual_bridge_warning.clone();
                     t.media = ms;
                     t.auto_sync = g.auto_sync.clone();
                     g.telemetry = t;
@@ -2963,6 +3163,7 @@ impl AudioRouter {
         let (mut last_in_l, mut last_in_r) = (0.0_f32, 0.0_f32);
         let mut start_fade_mul = 0.0_f32;
         let mut sub_env = 0.0_f32;
+        let mut mc_lfe_last_at: Option<Instant> = None;
         let mut live_rear = LiveRearExtractor::default();
         let mut ring_primed = false;
         let mut was_pkt_flowing = false;
@@ -3557,10 +3758,16 @@ impl AudioRouter {
                         let (mut out_l, mut out_r, mut rl, mut rr, mut side_l, mut side_r, raw_sub, mono_mix);
                         let raw_c;
                         let lfe_fold_live;
+                        let mut discrete_lfe_now = false;
                         if cap_is_discrete_mc {
                             // True discrete multichannel loopback: preserve distinct 7.1 Side vs Back surround channels
                             let fc_in = mc[2];
                             let lfe_in = mc[3];
+                            if lfe_in.abs() > 1e-4 {
+                                mc_lfe_last_at = Some(Instant::now());
+                            }
+                            discrete_lfe_now = mc_lfe_last_at
+                                .map_or(false, |tm| tm.elapsed() < Duration::from_millis(1200));
                             let has_back = cap_ch >= 7;
                             side_l = mc[4];
                             side_r = mc[5];
@@ -3577,7 +3784,8 @@ impl AudioRouter {
                                 rl = sl_in;
                                 rr = sr_in;
                             }
-                            raw_sub = rt.woofer_crossover.process_mono_mode(lfe_in, s.strict_sub_only);
+                            let sub_in = if discrete_lfe_now { lfe_in } else { mid };
+                            raw_sub = rt.woofer_crossover.process_mono_mode(sub_in, s.strict_sub_only);
                             lfe_fold_live = if !live_has_woo {
                                 rt.lfe_fold_lp.process_mono(lfe_in) * 0.55
                             } else {
@@ -3710,8 +3918,9 @@ impl AudioRouter {
                         if any_primary_active {
                             m_out_l = rt.center_delay_l.process(m_out_l, lap_delay_s);
                             m_out_r = rt.center_delay_r.process(m_out_r, lap_delay_s);
-                            m_out_l = soft_limit(rt.lap_lim_l.process_with_ceil(m_out_l, 0.86), s.soft_limiter);
-                            m_out_r = soft_limit(rt.lap_lim_r.process_with_ceil(m_out_r, 0.86), s.soft_limiter);
+                            let lap_ceil = if lap_is_bt { 0.86 } else { 0.94 };
+                            m_out_l = soft_limit(rt.lap_lim_l.process_with_ceil(m_out_l, lap_ceil), s.soft_limiter);
+                            m_out_r = soft_limit(rt.lap_lim_r.process_with_ceil(m_out_r, lap_ceil), s.soft_limiter);
                             if m_out_l.abs() > 0.96 || m_out_r.abs() > 0.96 {
                                 blk_clip = true;
                             }
@@ -3776,7 +3985,7 @@ impl AudioRouter {
                         blk_rear_l += (m_rl * m_rl) as f64;
                         blk_rear_r += (m_rr * m_rr) as f64;
 
-                        let sub_gate = if cap_is_discrete_mc {
+                        let sub_gate = if discrete_lfe_now {
                             1.0
                         } else {
                             let sub_abs = raw_sub.abs();
@@ -4105,6 +4314,7 @@ impl AudioRouter {
                     }
 
                     let mute_warn = self.build_windows_mute_warning(&[
+                        &ep.cap_id,
                         &ep.ext_id,
                         &ep.lap_id,
                         if rr_ready { &ep.rear_id } else { "" },
@@ -4116,34 +4326,38 @@ impl AudioRouter {
                         .find(|tg| tg.is_bluetooth && tg.role != SpeakerRole::Subwoofer)
                         .map(|tg| tg.device_name.as_str())
                         .unwrap_or("your Bluetooth speaker");
-                    let loopback_sync_note = if is_loopback
-                        && !cap_is_bt
-                        && (last_live_bt_active || plan.any_bt_active)
-                        && targets.iter().any(|tg| {
-                            !tg.is_bluetooth
-                                && tg.device_id.eq_ignore_ascii_case(&ep.cap_id)
-                                && !tg.device_id.eq_ignore_ascii_case(&primary_target.device_id)
-                        })
-                    {
-                        format!(
-                            "BT-first sync tip: Windows is playing to \"{}\" first, so Bluetooth lags behind it. Click Sound Output and pick \"{}\" so audio hits Bluetooth FIRST and CenterStage delays your laptop speaker to match — or use 5.1 / Media!",
-                            ep.cap_name.trim_end_matches(" (Loopback)"),
-                            bt_default_tip_name
-                        )
-                    } else {
-                        String::new()
-                    };
+                    let loopback_sync_note = build_live_loopback_isolation_note(
+                        is_loopback,
+                        ep.virtual_bridge_active,
+                        ep.virtual_bridge_installed,
+                        &ep.cap_id,
+                        ep.cap_name.trim_end_matches(" (Loopback)"),
+                        cap_is_bt,
+                        &targets,
+                        &primary_target.device_id,
+                        last_live_bt_active || plan.any_bt_active,
+                        bt_default_tip_name,
+                    );
                     let warn = combine_warnings(
-                        &combine_warnings(&live_bt_warn, &mute_warn),
-                        &loopback_sync_note,
+                        &combine_warnings(&ep.virtual_bridge_warning, &live_bt_warn),
+                        &combine_warnings(&mute_warn, &loopback_sync_note),
                     );
                     let ms = build_media_state(&self.media.lock().unwrap());
+                    let (ext_aud_id, ext_aud_name) = self.probe_external_audio_source();
                     let mut g = self.shared.lock().unwrap();
                     let auto_sync_snap = g.auto_sync.clone();
                     let mut t = EngineTelemetry::default();
                     t.running = true;
                     t.mode = "live".to_string();
-                    t.status = if has_sig {
+                    t.active_external_audio_dev_id = ext_aud_id;
+                    t.active_external_audio_dev_name = ext_aud_name;
+                    t.status = if ep.virtual_bridge_active {
+                        if has_sig {
+                            format!("Virtual Master · {conn_count} Active{gain_tag}")
+                        } else {
+                            format!("Virtual Master · {conn_count} Ready")
+                        }
+                    } else if has_sig {
                         format!("Running · {conn_count} Active{gain_tag}")
                     } else {
                         format!("Waiting · {conn_count} Connected")
@@ -4159,7 +4373,19 @@ impl AudioRouter {
                     t.min_floor_delay_ms = (live_bt_floor.max(last_live_floor_ms) * 10.0).round() / 10.0;
                     t.active_align_delay_ms = (last_live_lap_ms * 10.0).round() / 10.0;
                     t.calibrated_rear = last_live_cal_rear || plan.calibrated_rear;
-                    t.sync_note = if !any_bt_live {
+                    t.sync_note = if ep.virtual_bridge_active {
+                        if !any_bt_live {
+                            format!(
+                                "Virtual Master Bridge ({}) active (~{:.1} ms) — wired/laptop speakers synchronized",
+                                ep.virtual_bridge_driver, buf_ms + algo_lat
+                            )
+                        } else {
+                            format!(
+                                "Virtual Master Bridge ({}) active — all Bluetooth & wired speakers timed by CenterStage (~{:.0} ms path)",
+                                ep.virtual_bridge_driver, t.min_floor_delay_ms
+                            )
+                        }
+                    } else if !any_bt_live {
                         format!(
                             "Wired-only ultra-low latency (~{:.1} ms) — Bluetooth compensation bypassed",
                             buf_ms + algo_lat
@@ -4175,13 +4401,23 @@ impl AudioRouter {
                             t.min_floor_delay_ms, last_live_lap_ms
                         )
                     };
-                    t.applied_delay_front_ms = 0.0;
-                    t.applied_delay_center_ms = (last_live_lap_ms * 10.0).round() / 10.0;
+                    let primary_is_front_like = matches!(
+                        primary_target.role,
+                        SpeakerRole::FrontLR
+                            | SpeakerRole::FrontLeft
+                            | SpeakerRole::FrontRight
+                            | SpeakerRole::MonoAll
+                            | SpeakerRole::MirrorAll
+                    );
+                    let lap_applied_ms = (last_live_lap_ms.max(0.0) * 10.0).round() / 10.0;
+                    let lap_path_ms = ((buf_ms + algo_lat) * 10.0).round() / 10.0;
+                    t.applied_delay_front_ms = if primary_is_front_like { lap_applied_ms } else { 0.0 };
+                    t.applied_delay_center_ms = if primary_is_front_like { 0.0 } else { lap_applied_ms };
                     t.applied_delay_rear_ms = (last_live_rear_ms.max(0.0) * 10.0).round() / 10.0;
                     t.applied_delay_rear_right_ms = (last_live_rr_ms.max(0.0) * 10.0).round() / 10.0;
                     t.applied_delay_woofer_ms = (last_live_w_ms.max(0.0) * 10.0).round() / 10.0;
-                    t.path_latency_front_ms = 0.0;
-                    t.path_latency_center_ms = ((buf_ms + algo_lat) * 10.0).round() / 10.0;
+                    t.path_latency_front_ms = if primary_is_front_like { lap_path_ms } else { 0.0 };
+                    t.path_latency_center_ms = if primary_is_front_like { 0.0 } else { lap_path_ms };
                     t.path_latency_rear_ms = (plan.path_rear_ms * 10.0).round() / 10.0;
                     t.path_latency_rear_right_ms = (plan.path_rear_right_ms * 10.0).round() / 10.0;
                     t.path_latency_woofer_ms = (plan.path_woofer_ms * 10.0).round() / 10.0;
@@ -4353,9 +4589,14 @@ impl AudioRouter {
                     t.any_bt_active = plan.any_bt_active
                         || spk_rows.iter().any(|sp| sp.is_bluetooth);
                     t.bt_bypass_active = !t.any_bt_active;
-                    if live_bt_floor > t.min_floor_delay_ms {
-                        t.min_floor_delay_ms = (live_bt_floor * 10.0).round() / 10.0;
+                    if last_live_floor_ms > t.min_floor_delay_ms {
+                        t.min_floor_delay_ms = (last_live_floor_ms * 10.0).round() / 10.0;
                     }
+                    let cap_cal_air = if cap_is_bt {
+                        lookup_calibrated_offset(&s.calibrated_device_offsets_ms, &ep.cap_id)
+                    } else {
+                        None
+                    };
                     let bt_sw_ms = if t.bt_bypass_active {
                         0.0
                     } else {
@@ -4372,6 +4613,7 @@ impl AudioRouter {
                                 .filter(|sl| sl.output.is_ready() && sl.target.is_bluetooth)
                                 .map(|sl| sl.output.target_queue_ms())
                                 .fold(0.0_f64, f64::max),
+                            if cap_is_bt { 20.0 } else { 0.0 },
                         ]
                         .into_iter()
                         .fold(0.0_f64, f64::max);
@@ -4379,13 +4621,18 @@ impl AudioRouter {
                     };
                     let bt_hw_ms = if t.bt_bypass_active {
                         0.0
+                    } else if let Some(cal) = cap_cal_air {
+                        cal
                     } else {
-                        (live_bt_floor - bt_sw_ms).max(0.0)
+                        (last_live_floor_ms - bt_sw_ms).max(0.0)
                     };
                     t.bt_software_delay_ms = (bt_sw_ms * 10.0).round() / 10.0;
                     t.bt_hardware_floor_ms = (bt_hw_ms * 10.0).round() / 10.0;
                     t.active_speakers = spk_rows;
                     t.adapter_blocked_bt_ids = g.adapter_blocked_bt_ids.clone();
+                    t.virtual_bridge_installed = ep.virtual_bridge_installed;
+                    t.virtual_bridge_driver = ep.virtual_bridge_driver.clone();
+                    t.virtual_bridge_active = ep.virtual_bridge_active;
                     g.telemetry = t;
                 }
 
@@ -4412,445 +4659,6 @@ impl AudioRouter {
         self.bt_rear_right_ready.store(false, Ordering::Relaxed);
         self.bt_woofer_ready.store(false, Ordering::Relaxed);
         res
-    }
-
-    fn run_virtual_bridge_4ch(&self, ep: &ResolvedEndpoints, rt: &mut EngineDspRuntime) -> Result<(), String> {
-        let en = create_enumerator().map_err(|e| format!("COM enumerator failed: {e}"))?;
-        let cap_dev = get_device_by_id(&en, &ep.cap_id).ok_or_else(|| format!("Virtual bridge capture unavailable: {}", ep.cap_name))?;
-        let s_init = self.shared.lock().unwrap().settings.clone();
-        let buf_hns = buffer_hns_for_mode(&s_init.latency_mode);
-
-        let (cap_client, cap_ch, cap_float, cap_bits, capture) = unsafe {
-            let cc = cap_dev.Activate::<IAudioClient>(CLSCTX_ALL, None).map_err(|e| format!("Virtual cap activate: {e}"))?;
-            let fmt = cc.GetMixFormat().map_err(|e| format!("Virtual GetMixFormat: {e}"))?;
-            let wf = &*fmt;
-            let ch = (wf.nChannels as usize).max(1);
-            let flt = is_float_format(fmt);
-            let bits = wf.wBitsPerSample;
-            let hr = cc.Initialize(share_mode_shared(), 0, buf_hns, 0, fmt, None);
-            CoTaskMemFree(Some(fmt as *const _));
-            hr.map_err(|e| format!("Virtual cap Initialize: {e}"))?;
-            let svc = capture_service(&cc).ok_or_else(|| "Virtual cap GetService failed".to_string())?;
-            (cc, ch, flt, bits, svc)
-        };
-
-        let master_is_lap = ep.ext_id.is_empty();
-        let master_id = if master_is_lap { &ep.lap_id } else { &ep.ext_id };
-        let master_opt = open_low_latency_render_device(&en, master_id, &s_init.latency_mode, TARGET_SAMPLE_RATE, true);
-
-        rt.clear_delays();
-        rt.laptop_eq.reset();
-        rt.woofer_crossover.reset();
-        rt.rear_filter.reset();
-        rt.center_extractor.reset();
-        rt.lap_synced_out.close();
-        if !master_is_lap && !ep.lap_id.is_empty() && !ep.lap_id.eq_ignore_ascii_case(&ep.ext_id) {
-            rt.lap_synced_out.open(&en, &ep.lap_id, &s_init.latency_mode, TARGET_SAMPLE_RATE);
-        }
-        if !ep.rear_id.is_empty() && !ep.rear_id.eq_ignore_ascii_case(&ep.ext_id) && !ep.rear_id.eq_ignore_ascii_case(&ep.lap_id) {
-            rt.bt_rear_out.open(&en, &ep.rear_id, &s_init.latency_mode, TARGET_SAMPLE_RATE);
-        }
-        if !ep.rear_right_id.is_empty()
-            && !ep.rear_right_id.eq_ignore_ascii_case(&ep.ext_id)
-            && !ep.rear_right_id.eq_ignore_ascii_case(&ep.lap_id)
-            && !ep.rear_right_id.eq_ignore_ascii_case(&ep.rear_id)
-        {
-            rt.bt_rear_right_out.open(&en, &ep.rear_right_id, &s_init.latency_mode, TARGET_SAMPLE_RATE);
-        }
-        if !ep.woofer_id.is_empty()
-            && !ep.woofer_id.eq_ignore_ascii_case(&ep.ext_id)
-            && !ep.woofer_id.eq_ignore_ascii_case(&ep.lap_id)
-        {
-            rt.bt_woofer_out.open(&en, &ep.woofer_id, &s_init.latency_mode, TARGET_SAMPLE_RATE);
-        }
-
-        self.bt_rear_ready.store(rt.bt_rear_out.is_ready(), Ordering::Relaxed);
-        self.bt_rear_right_ready.store(rt.bt_rear_right_out.is_ready(), Ordering::Relaxed);
-        self.bt_woofer_ready.store(rt.bt_woofer_out.is_ready(), Ordering::Relaxed);
-
-        const MCAP: usize = 16384;
-        const MMASK: usize = MCAP - 1;
-        let ch_store = cap_ch.clamp(2, 8);
-        let mut m_ring = vec![0.0_f32; MCAP * ch_store];
-        let (mut m_read, mut m_write, mut m_fill) = (0usize, 0usize, 0usize);
-
-        unsafe {
-            let _ = cap_client.Start();
-            if let Some(ref m) = master_opt {
-                let _ = m.client.Start();
-            }
-        }
-
-        let mut tmp_cap = vec![0.0_f32; 16384];
-        let mut ext_out = vec![0.0_f32; 4096];
-        let mut lap_out = vec![0.0_f32; 4096];
-        let mut rear_out = vec![0.0_f32; 4096];
-        let mut rear_r_out = vec![0.0_f32; 4096];
-        let mut woofer_out = vec![0.0_f32; 4096];
-        let (mut rms_el, mut rms_er, mut rms_ll, mut rms_lr) = (0.0, 0.0, 0.0, 0.0);
-        let mut rms_src = [0.0_f64; 6];
-        let mut tick = 4;
-
-        while !self.stop_requested.load(Ordering::Relaxed)
-            && !self.devices_changed.load(Ordering::Relaxed)
-            && !self.calibration_active.load(Ordering::Relaxed)
-        {
-            let (s, mode_cur) = {
-                let g = self.shared.lock().unwrap();
-                (g.settings.clone(), g.mode.clone())
-            };
-            if mode_cur != "live" {
-                break;
-            }
-            let sleep_ms = sleep_ms_for_mode(&s.latency_mode);
-            rt.laptop_eq.configure(TARGET_SAMPLE_RATE as f64, &s.laptop_eq);
-            rt.woofer_crossover.configure(TARGET_SAMPLE_RATE as f64, effective_woofer_cutoff_hz(&s));
-            rt.rear_filter.configure(TARGET_SAMPLE_RATE as f64, s.rear_low_pass_hz);
-
-            unsafe {
-                while let Ok(pkt) = capture.GetNextPacketSize() {
-                    if pkt == 0 {
-                        break;
-                    }
-                    let mut p: *mut u8 = ptr::null_mut();
-                    let mut fr = 0u32;
-                    let mut fl = 0u32;
-                    if capture.GetBuffer(&mut p, &mut fr, &mut fl, None, None).is_err() {
-                        break;
-                    }
-                    let rf = fr as usize;
-                    if (fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && rf > 0 && !p.is_null() {
-                        let need = rf * cap_ch;
-                        if tmp_cap.len() < need {
-                            tmp_cap.resize(need * 2, 0.0);
-                        }
-                        decode_input_buffer(p, rf, cap_ch, cap_float, cap_bits, &mut tmp_cap);
-                        for i in 0..rf {
-                            if m_fill >= MCAP - 2 {
-                                m_read = (m_read + 1) & MMASK;
-                                m_fill -= 1;
-                            }
-                            for c in 0..ch_store {
-                                m_ring[m_write * ch_store + c] = if c < cap_ch { tmp_cap[i * cap_ch + c] } else { 0.0 };
-                            }
-                            m_write = (m_write + 1) & MMASK;
-                            m_fill += 1;
-                        }
-                    }
-                    let _ = capture.ReleaseBuffer(fr);
-                }
-            }
-
-            let mut master_pad = 0u32;
-            let mut frames = 0u32;
-            let mut master_target_ms = 8.0_f64;
-            let mut master_stream_ms = 0.0_f64;
-            let mut master_is_bt = false;
-
-            if let Some(ref m) = master_opt {
-                master_stream_ms = m.reported_stream_latency_ms;
-                master_is_bt = m.is_bluetooth;
-                let max_pad = if m.buf_frames <= m.period_frames.saturating_mul(2) {
-                    m.buf_frames
-                } else {
-                    max_render_pad_frames(&s.latency_mode).clamp(m.period_frames.max(64), m.buf_frames)
-                };
-                master_target_ms = (max_pad as f64) * 1000.0 / (TARGET_SAMPLE_RATE as f64);
-                unsafe {
-                    master_pad = m.client.GetCurrentPadding().unwrap_or(0);
-                }
-                frames = max_pad.saturating_sub(master_pad).min(m.buf_frames.saturating_sub(master_pad));
-            }
-            let _ = master_pad;
-
-            let master_m = self.master_mute.load(Ordering::Relaxed);
-            let front_in = EndpointTimingInput {
-                active: !master_is_lap && master_opt.is_some() && !master_m && !s.mute_external,
-                device_id: ep.ext_id.clone(),
-                is_bluetooth: !master_is_lap && master_is_bt,
-                reported_stream_ms: if !master_is_lap { master_stream_ms } else { 0.0 },
-                queue_ms: if !master_is_lap { master_target_ms } else { 0.0 },
-            };
-            let center_in = EndpointTimingInput {
-                active: (master_is_lap && master_opt.is_some() || rt.lap_synced_out.is_ready()) && !master_m && !s.mute_laptop,
-                device_id: ep.lap_id.clone(),
-                is_bluetooth: if master_is_lap { master_is_bt } else { rt.lap_synced_out.is_bluetooth() },
-                reported_stream_ms: if master_is_lap { master_stream_ms } else { rt.lap_synced_out.reported_stream_ms() },
-                queue_ms: if master_is_lap { master_target_ms } else { rt.lap_synced_out.target_queue_ms() },
-            };
-            let rear_in = EndpointTimingInput {
-                active: rt.bt_rear_out.is_ready() && s.enable_rear && !master_m && !s.mute_rear,
-                device_id: ep.rear_id.clone(),
-                is_bluetooth: rt.bt_rear_out.is_bluetooth(),
-                reported_stream_ms: rt.bt_rear_out.reported_stream_ms(),
-                queue_ms: rt.bt_rear_out.target_queue_ms(),
-            };
-            let rr_in = EndpointTimingInput {
-                active: rt.bt_rear_right_out.is_ready() && s.enable_rear && !master_m && !s.mute_rear_right,
-                device_id: ep.rear_right_id.clone(),
-                is_bluetooth: rt.bt_rear_right_out.is_bluetooth(),
-                reported_stream_ms: rt.bt_rear_right_out.reported_stream_ms(),
-                queue_ms: rt.bt_rear_right_out.target_queue_ms(),
-            };
-            let w_in = EndpointTimingInput {
-                active: rt.bt_woofer_out.is_ready() && s.enable_woofer && !master_m && !s.mute_woofer,
-                device_id: ep.woofer_id.clone(),
-                is_bluetooth: rt.bt_woofer_out.is_bluetooth(),
-                reported_stream_ms: rt.bt_woofer_out.reported_stream_ms(),
-                queue_ms: rt.bt_woofer_out.target_queue_ms(),
-            };
-            let align = compute_channel_alignment(&s, &front_in, &center_in, &rear_in, &rr_in, &w_in);
-
-            if frames > 0 {
-                let nf = frames as usize;
-                if ext_out.len() < nf * 2 { ext_out.resize(nf * 4, 0.0); }
-                if lap_out.len() < nf * 2 { lap_out.resize(nf * 4, 0.0); }
-                if rear_out.len() < nf * 2 { rear_out.resize(nf * 4, 0.0); }
-                if rear_r_out.len() < nf * 2 { rear_r_out.resize(nf * 4, 0.0); }
-                if woofer_out.len() < nf * 2 { woofer_out.resize(nf * 4, 0.0); }
-                ext_out[..nf * 2].fill(0.0);
-                lap_out[..nf * 2].fill(0.0);
-                rear_out[..nf * 2].fill(0.0);
-                rear_r_out[..nf * 2].fill(0.0);
-                woofer_out[..nf * 2].fill(0.0);
-
-                let ext_g = db_to_linear(s.external_gain_db);
-                let lap_g = db_to_linear(s.center_gain_db);
-                let rear_g = db_to_linear(s.rear_gain_db);
-                let rear_r_g = db_to_linear(s.rear_right_gain_db);
-                let woof_g = db_to_linear(s.woofer_gain_db);
-                let phase = if s.invert_center_phase { -1.0_f32 } else { 1.0_f32 };
-
-                let ext_ds = (align.applied_front_ms * TARGET_SAMPLE_RATE as f64) / 1000.0;
-                let lap_ds = (align.applied_center_ms * TARGET_SAMPLE_RATE as f64) / 1000.0;
-                let rear_ds = (align.applied_rear_ms * TARGET_SAMPLE_RATE as f64) / 1000.0;
-                let rr_ds = (align.applied_rear_right_ms * TARGET_SAMPLE_RATE as f64) / 1000.0;
-                let woof_ds = (align.applied_woofer_ms * TARGET_SAMPLE_RATE as f64) / 1000.0;
-                let eq_on = s.laptop_eq.enabled;
-                rt.stereo_bass_lp.configure(TARGET_SAMPLE_RATE as f64);
-                let has_ext_v = !ep.ext_id.is_empty() && !master_m && !s.mute_external;
-                let has_woo_v = rt.bt_woofer_out.is_ready() && s.enable_woofer && !master_m && !s.mute_woofer;
-                let (mut b_el, mut b_er, mut b_ll, mut b_lr) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-                let mut b_src = [0.0_f64; 6];
-
-                for i in 0..nf {
-                    let (mut fl, mut fr, mut fc, mut lfe, mut sl, mut sr, mut bl, mut br) =
-                        (0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                    if m_fill > 0 {
-                        let off = m_read * ch_store;
-                        if ch_store == 2 {
-                            let l2 = m_ring[off];
-                            let r2 = m_ring[off + 1];
-                            let ea = if s.center_algorithm == "stft_center" || s.center_algorithm == "off" {
-                                "fast_center"
-                            } else {
-                                s.center_algorithm.as_str()
-                            };
-                            if ea == "mirror" {
-                                fl = l2;
-                                fr = r2;
-                                fc = 0.5 * (l2 + r2);
-                            } else {
-                                let c2 = rt.center_extractor.process_sample(l2, r2, ea, s.center_focus as f32);
-                                let strict_no_bleed = s.strict_isolation_v1 && s.center_bleed_ext <= 0.001;
-                                let net_bleed_l = if strict_no_bleed { 0.0 } else { s.center_bleed_ext.max(s.matrix.ext_left.fc).clamp(0.0, 1.0) as f32 };
-                                let net_bleed_r = if strict_no_bleed { 0.0 } else { s.center_bleed_ext.max(s.matrix.ext_right.fc).clamp(0.0, 1.0) as f32 };
-                                fl = l2 - c2 * (1.0 - net_bleed_l);
-                                fr = r2 - c2 * (1.0 - net_bleed_r);
-                                fc = c2;
-                                if !has_woo_v && has_ext_v && !strict_no_bleed {
-                                    let sub_c = rt.stereo_bass_lp.process_mono(c2);
-                                    fl += sub_c * (1.0 - net_bleed_l);
-                                    fr += sub_c * (1.0 - net_bleed_r);
-                                } else {
-                                    rt.stereo_bass_lp.process_mono(0.0);
-                                }
-                            }
-                            if s.enable_rear && (s.rear_ambient_mix > 0.01 || s.live_stereo_surround) {
-                                let amb_v = if s.rear_ambient_mix > 0.01 {
-                                    s.rear_ambient_mix.clamp(0.0, 1.0) as f32
-                                } else {
-                                    0.55_f32
-                                };
-                                let (m_sl, m_sr) = rt.media_rear_extractor.step(
-                                    l2,
-                                    r2,
-                                    rt.center_extractor.last_center_activity(),
-                                    amb_v,
-                                );
-                                sl = m_sl;
-                                sr = m_sr;
-                            }
-                        } else {
-                            let mc = unpack_canonical_frame(&m_ring[off..off + ch_store], ch_store);
-                            fl = mc[0]; fr = mc[1]; fc = mc[2]; lfe = mc[3];
-                            sl = mc[4]; sr = mc[5]; bl = mc[6]; br = mc[7];
-                        }
-                        m_read = (m_read + 1) & MMASK;
-                        m_fill -= 1;
-                    }
-                    b_src[0] += (fl * fl) as f64; b_src[1] += (fr * fr) as f64; b_src[2] += (fc * fc) as f64;
-                    b_src[3] += (lfe * lfe) as f64; b_src[4] += (sl * sl) as f64; b_src[5] += (sr * sr) as f64;
-
-                    let side = 0.5 * (fl - fr);
-                    let strict_no_bleed_v = s.strict_isolation_v1 && s.center_bleed_ext <= 0.001;
-                    let mut el_mix = s.matrix.ext_left.clone();
-                    let mut er_mix = s.matrix.ext_right.clone();
-                    if strict_no_bleed_v {
-                        el_mix.fc = 0.0;
-                        er_mix.fc = 0.0;
-                    }
-                    let mut el = mix_channel(&el_mix, fl, fr, fc, lfe, sl, sr, bl, br, side) * ext_g;
-                    let mut er = mix_channel(&er_mix, fl, fr, fc, lfe, sl, sr, bl, br, side) * ext_g;
-                    let mut ll = mix_channel(&s.matrix.lap_left, fl, fr, fc, lfe, sl, sr, bl, br, side) * lap_g * phase;
-                    let mut lr = mix_channel(&s.matrix.lap_right, fl, fr, fc, lfe, sl, sr, bl, br, side) * lap_g * phase;
-                    if s.swap_external_lr { std::mem::swap(&mut el, &mut er); }
-                    if s.swap_laptop_lr { std::mem::swap(&mut ll, &mut lr); }
-                    rt.laptop_eq.process_stereo(&mut ll, &mut lr, eq_on);
-                    el = rt.front_left_delay.process(el, ext_ds);
-                    er = rt.front_right_delay.process(er, ext_ds);
-                    ll = rt.center_delay_l.process(ll, lap_ds);
-                    lr = rt.center_delay_r.process(lr, lap_ds);
-                    if master_m || s.mute_external {
-                        el = 0.0; er = 0.0;
-                    } else {
-                        el = soft_limit(rt.ext_lim_l.process(el), s.soft_limiter);
-                        er = soft_limit(rt.ext_lim_r.process(er), s.soft_limiter);
-                    }
-                    if master_m || s.mute_laptop {
-                        ll = 0.0; lr = 0.0;
-                    } else {
-                        ll = soft_limit(rt.lap_lim_l.process(ll), s.soft_limiter);
-                        lr = soft_limit(rt.lap_lim_r.process(lr), s.soft_limiter);
-                    }
-                    ext_out[i * 2] = el; ext_out[i * 2 + 1] = er;
-                    lap_out[i * 2] = ll; lap_out[i * 2 + 1] = lr;
-                    b_el += (el * el) as f64; b_er += (er * er) as f64;
-                    b_ll += (ll * ll) as f64; b_lr += (lr * lr) as f64;
-
-                    let mut rl = mix_channel(&s.matrix.rear_left, fl, fr, fc, lfe, sl, sr, bl, br, side);
-                    let mut rr = mix_channel(&s.matrix.rear_right, fl, fr, fc, lfe, sl, sr, bl, br, side);
-                    rt.rear_filter.process_stereo(&mut rl, &mut rr);
-                    rl = rt.rear_left_delay.process(rl * rear_g, rear_ds);
-                    rr = rt.rear_right_delay.process(rr * rear_r_g, rr_ds);
-                    rl = if master_m || s.mute_rear || !s.enable_rear { 0.0 } else { soft_limit(rt.rear_lim_l.process(rl), s.soft_limiter) * 0.94 };
-                    rr = if master_m || s.mute_rear_right || !s.enable_rear { 0.0 } else { soft_limit(rt.rear_lim_r.process(rr), s.soft_limiter) * 0.94 };
-                    if rt.bt_rear_right_out.is_ready() {
-                        rear_out[i * 2] = rl; rear_out[i * 2 + 1] = rl;
-                        rear_r_out[i * 2] = rr; rear_r_out[i * 2 + 1] = rr;
-                    } else {
-                        rear_out[i * 2] = rl; rear_out[i * 2 + 1] = rr;
-                    }
-
-                    let w_raw = mix_channel(&s.matrix.woofer, fl, fr, fc, lfe, sl, sr, bl, br, side);
-                    let wf = rt.woofer_delay.process(rt.woofer_crossover.process_mono_mode(w_raw, s.strict_sub_only) * woof_g, woof_ds);
-                    let wl = if master_m || s.mute_woofer || !s.enable_woofer { 0.0 } else { soft_limit(rt.woofer_lim.process(wf), s.soft_limiter) * 0.95 };
-                    woofer_out[i * 2] = wl; woofer_out[i * 2 + 1] = wl;
-                }
-
-                if let Some(ref m) = master_opt {
-                    let src_slice = if master_is_lap { &lap_out } else { &ext_out };
-                    unsafe {
-                        if let Ok(p) = m.render.GetBuffer(frames) {
-                            if !p.is_null() {
-                                ptr::copy_nonoverlapping(src_slice.as_ptr(), p as *mut f32, nf * 2);
-                                let _ = m.render.ReleaseBuffer(frames, 0);
-                            }
-                        }
-                    }
-                }
-                if !master_is_lap && rt.lap_synced_out.is_ready() {
-                    rt.lap_synced_out.push_and_drain(&lap_out, nf);
-                }
-                rt.bt_rear_out.push_and_drain(&rear_out, nf);
-                rt.bt_rear_right_out.push_and_drain(&rear_r_out, nf);
-                rt.bt_woofer_out.push_and_drain(&woofer_out, nf);
-
-                let inv = 1.0 / (nf as f64);
-                rms_el = smooth_meter(rms_el, (b_el * inv).sqrt());
-                rms_er = smooth_meter(rms_er, (b_er * inv).sqrt());
-                rms_ll = smooth_meter(rms_ll, (b_ll * inv).sqrt());
-                rms_lr = smooth_meter(rms_lr, (b_lr * inv).sqrt());
-                for k in 0..6 {
-                    rms_src[k] = smooth_meter(rms_src[k], (b_src[k] * inv).sqrt());
-                }
-            }
-
-            tick += 1;
-            if tick >= 5 {
-                tick = 0;
-                let ms = build_media_state(&self.media.lock().unwrap());
-                let mut g = self.shared.lock().unwrap();
-                let auto_sync_snap = g.auto_sync.clone();
-                let mut t = EngineTelemetry::default();
-                t.running = true;
-                t.mode = "live".to_string();
-                t.status = "4-Ch Sync Bridge · Zero Echo".to_string();
-                t.sample_rate = TARGET_SAMPLE_RATE;
-                t.signal_detected = (rms_el + rms_er + rms_ll + rms_lr) > 0.002;
-                t.buffer_fill_ms = ((m_fill as f64 * 1000.0 / TARGET_SAMPLE_RATE as f64) * 10.0).round() / 10.0;
-                t.estimated_latency_ms = (((align.path_front_ms + align.applied_front_ms).max(align.min_floor_delay_ms)) * 10.0).round() / 10.0;
-                t.any_bt_active = align.any_bt_active;
-                t.bt_bypass_active = align.bt_bypass_active;
-                t.min_floor_delay_ms = (align.min_floor_delay_ms * 10.0).round() / 10.0;
-                t.active_align_delay_ms = (align.active_align_delay_ms * 10.0).round() / 10.0;
-                t.calibrated_rear = align.calibrated_rear;
-                t.sync_note = format_sync_note(&align, align.path_front_ms.max(align.path_center_ms));
-                t.applied_delay_front_ms = (align.applied_front_ms * 10.0).round() / 10.0;
-                t.applied_delay_center_ms = (align.applied_center_ms * 10.0).round() / 10.0;
-                t.applied_delay_rear_ms = (align.applied_rear_ms * 10.0).round() / 10.0;
-                t.applied_delay_rear_right_ms = (align.applied_rear_right_ms * 10.0).round() / 10.0;
-                t.applied_delay_woofer_ms = (align.applied_woofer_ms * 10.0).round() / 10.0;
-                t.path_latency_front_ms = (align.path_front_ms * 10.0).round() / 10.0;
-                t.path_latency_center_ms = (align.path_center_ms * 10.0).round() / 10.0;
-                t.path_latency_rear_ms = (align.path_rear_ms * 10.0).round() / 10.0;
-                t.path_latency_rear_right_ms = (align.path_rear_right_ms * 10.0).round() / 10.0;
-                t.path_latency_woofer_ms = (align.path_woofer_ms * 10.0).round() / 10.0;
-                t.auto_sync = auto_sync_snap;
-                t.capture_device_name = ep.cap_name.clone();
-                t.external_device_name = ep.ext_name.clone();
-                t.center_device_name = ep.lap_name.clone();
-                t.rear_device_name = if rt.bt_rear_out.is_ready() { ep.rear_name.clone() } else { "Not connected".to_string() };
-                t.rear_right_device_name = if rt.bt_rear_right_out.is_ready() { ep.rear_right_name.clone() } else { "Not connected".to_string() };
-                t.woofer_device_name = if rt.bt_woofer_out.is_ready() { ep.woofer_name.clone() } else { "Not connected".to_string() };
-                t.active_capture_id = ep.cap_id.clone();
-                t.active_external_id = ep.ext_id.clone();
-                t.active_center_id = ep.lap_id.clone();
-                t.active_rear_id = if rt.bt_rear_out.is_ready() { ep.rear_id.clone() } else { String::new() };
-                t.active_rear_right_id = if rt.bt_rear_right_out.is_ready() { ep.rear_right_id.clone() } else { String::new() };
-                t.active_woofer_id = if rt.bt_woofer_out.is_ready() { ep.woofer_id.clone() } else { String::new() };
-                t.in_left = rms_src[0]; t.in_right = rms_src[1]; t.in_center = rms_src[2];
-                t.in_side = rms_src[4].max(rms_src[5]);
-                t.ext_left = rms_el; t.ext_right = rms_er; t.lap_left = rms_ll; t.lap_right = rms_lr;
-                t.source_levels = rms_src.to_vec();
-                t.media = ms;
-                t.tester = TesterState {
-                    active: false,
-                    channel: g.tester_channel.clone(),
-                    pan: g.tester_pan as f64,
-                    volume: g.tester_volume as f64,
-                    playing: g.tester_playing,
-                };
-                g.telemetry = t;
-            }
-            if let Some(ref m) = master_opt {
-                if let Some(ref ev) = m.event {
-                    ev.wait((sleep_ms as u32).max(4).min(16));
-                    continue;
-                }
-            }
-            thread::sleep(Duration::from_millis(sleep_ms));
-        }
-
-        unsafe {
-            let _ = cap_client.Stop();
-            if let Some(ref m) = master_opt { let _ = m.client.Stop(); }
-        }
-        rt.lap_synced_out.close();
-        rt.bt_rear_out.close();
-        rt.bt_rear_right_out.close();
-        rt.bt_woofer_out.close();
-        Ok(())
     }
 
     fn run_dual_split(
@@ -5824,12 +5632,15 @@ impl AudioRouter {
                         let rr_ready = self.bt_rear_ready.load(Ordering::Relaxed);
                         let rrr_ready = self.bt_rear_right_ready.load(Ordering::Relaxed);
                         let wf_ready = self.bt_woofer_ready.load(Ordering::Relaxed);
+                        let (ext_aud_id, ext_aud_name) = self.probe_external_audio_source();
 
                         let mut g = self.shared.lock().unwrap();
                         let auto_sync_snap = g.auto_sync.clone();
                         let mut t = EngineTelemetry::default();
                         t.running = true;
                         t.mode = mode.to_string();
+                        t.active_external_audio_dev_id = ext_aud_id;
+                        t.active_external_audio_dev_name = ext_aud_name;
                         t.status = if mode == "test" {
                             if t_playing {
                                 format!("Testing: {}", t_channel.to_uppercase())
@@ -5903,6 +5714,9 @@ impl AudioRouter {
                             playing: g.tester_playing,
                         };
                         t.adapter_blocked_bt_ids = g.adapter_blocked_bt_ids.clone();
+                        t.virtual_bridge_installed = ep.virtual_bridge_installed;
+                        t.virtual_bridge_driver = ep.virtual_bridge_driver.clone();
+                        t.virtual_bridge_active = false;
                         g.telemetry = t;
                     }
                 } else {
@@ -5985,8 +5799,9 @@ impl AudioRouter {
         };
         self.set_auto_sync_state(st.clone());
 
-        // Give worker loop up to 200ms to release exclusive audio devices cleanly
-        thread::sleep(Duration::from_millis(90));
+        // Wait for worker loop to release exclusive/active WASAPI audio devices cleanly
+        self.wait_for_worker_idle(800);
+        thread::sleep(Duration::from_millis(45));
 
         let s = self.shared.lock().unwrap().settings.clone();
         let ep = self.resolve_endpoints(&s);
@@ -6228,6 +6043,181 @@ impl AudioRouter {
         self.shared.lock().unwrap().test30_status = st;
     }
 
+    fn write_30s_master_frames(
+        master_c: &OpenedRenderClient,
+        master_resamp: &mut MasterResampler,
+        master_buf: &[f32],
+        frames: usize,
+        write_dev: usize,
+    ) {
+        unsafe {
+            if master_resamp.needs_resample() {
+                master_resamp.push_48k(master_buf, frames);
+                let sl = master_resamp.take_dev_slice(write_dev);
+                let cnt = sl.len() / 2;
+                if cnt > 0 {
+                    if let Ok(p) = master_c.render.GetBuffer(cnt as u32) {
+                        if !p.is_null() {
+                            ptr::copy_nonoverlapping(sl.as_ptr(), p as *mut f32, cnt * 2);
+                            let _ = master_c.render.ReleaseBuffer(cnt as u32, 0);
+                        }
+                    }
+                }
+            } else if let Ok(p) = master_c.render.GetBuffer(frames as u32) {
+                if !p.is_null() {
+                    ptr::copy_nonoverlapping(master_buf.as_ptr(), p as *mut f32, frames * 2);
+                    let _ = master_c.render.ReleaseBuffer(frames as u32, 0);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_verified_bt_latency_rounds(
+        mic_lat: &[f32],
+        lap_chirp: &[f32],
+        bt_chirp: &[f32],
+        fire_ts: &[usize],
+        bt_name: &str,
+        wired_q_ms: f64,
+        wired_stream_ms: f64,
+        bt_q_ms: f64,
+        bt_stream_ms: f64,
+    ) -> (Vec<Test30sLatencyRound>, Vec<f64>, Option<(f64, f64, usize)>) {
+        // 1. Locate consistent wired/laptop chirp arrivals (must agree within +-18 ms across rounds)
+        let mut raw_laps: Vec<Option<(f64, f64)>> = Vec::with_capacity(fire_ts.len());
+        let mut rel_laps_ms: Vec<f64> = Vec::new();
+        for &ft in fire_ts {
+            let lo = ft.saturating_sub(2400);
+            let hi = ft + 14400;
+            let hit = detect_chirp_arrival_with_min_corr(mic_lat, lap_chirp, lo, hi, 0.0025, 4.0);
+            if let Some((pk_idx, _)) = hit {
+                let rel_ms = (pk_idx - (ft as f64)) * 1000.0 / (TARGET_SAMPLE_RATE as f64);
+                if (-20.0..=220.0).contains(&rel_ms) {
+                    rel_laps_ms.push(rel_ms);
+                }
+            }
+            raw_laps.push(hit);
+        }
+        let med_lap_ms = if !rel_laps_ms.is_empty() {
+            let mut sorted = rel_laps_ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            Some(sorted[sorted.len() / 2])
+        } else {
+            None
+        };
+
+        // 2. For each consistent wired round, search strictly >= 70 ms later for the BT chirp
+        struct CandRound {
+            idx: usize,
+            d_ms: f64,
+            extra: f64,
+            lsnr: f64,
+            bsnr: f64,
+        }
+        let mut cands: Vec<CandRound> = Vec::new();
+        for (ri, &ft) in fire_ts.iter().enumerate() {
+            let Some((l_idx, lsnr)) = raw_laps[ri] else {
+                continue;
+            };
+            let rel_ms = (l_idx - (ft as f64)) * 1000.0 / (TARGET_SAMPLE_RATE as f64);
+            if med_lap_ms.map_or(true, |m| (rel_ms - m).abs() > 18.0) {
+                continue;
+            }
+            let li = l_idx.round() as usize;
+            // Bluetooth A2DP hardware + queue delay cannot be less than 70 ms (3360 samples @ 48 kHz)
+            let bt_hit = detect_chirp_arrival_with_min_corr(
+                mic_lat,
+                bt_chirp,
+                li + 3360,
+                li + 24000,
+                0.0025,
+                4.0,
+            );
+            let Some((b_idx, bsnr)) = bt_hit else {
+                continue;
+            };
+            let d_ms = (b_idx - l_idx) * 1000.0 / (TARGET_SAMPLE_RATE as f64);
+            let extra = d_ms + wired_q_ms + wired_stream_ms - bt_q_ms - bt_stream_ms;
+            if (55.0..=420.0).contains(&extra) {
+                cands.push(CandRound {
+                    idx: ri,
+                    d_ms,
+                    extra,
+                    lsnr,
+                    bsnr,
+                });
+            }
+        }
+
+        // 3. Reject outlier detections outside +-22 ms of median extra; require >= 2 tight rounds
+        let verified = if cands.len() >= 2 {
+            let mut exs: Vec<f64> = cands.iter().map(|c| c.extra).collect();
+            exs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med_ex = exs[exs.len() / 2];
+            let cluster: Vec<&CandRound> = cands
+                .iter()
+                .filter(|c| (c.extra - med_ex).abs() <= 22.0)
+                .collect();
+            if cluster.len() >= 2 {
+                let min_e = cluster.iter().map(|c| c.extra).fold(f64::INFINITY, f64::min);
+                let max_e = cluster.iter().map(|c| c.extra).fold(f64::NEG_INFINITY, f64::max);
+                let spread = max_e - min_e;
+                if spread <= 35.0 {
+                    let mean_e = ((cluster.iter().map(|c| c.extra).sum::<f64>()
+                        / (cluster.len() as f64))
+                        * 10.0)
+                        .round()
+                        / 10.0;
+                    Some((mean_e.clamp(55.0, 420.0), spread, cluster.len()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let med_keep: Option<f64> = if cands.len() >= 2 {
+            let mut exs: Vec<f64> = cands.iter().map(|c| c.extra).collect();
+            exs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            Some(exs[exs.len() / 2])
+        } else {
+            None
+        };
+
+        let mut rounds = Vec::with_capacity(fire_ts.len());
+        let mut valid_diffs = Vec::new();
+        for ri in 0..fire_ts.len() {
+            if let Some(c) = cands.iter().find(|c| c.idx == ri) {
+                let in_cluster = med_keep.map_or(true, |m| (c.extra - m).abs() <= 22.0);
+                if in_cluster {
+                    valid_diffs.push(c.d_ms);
+                }
+                rounds.push(Test30sLatencyRound {
+                    round: (ri + 1) as u8,
+                    device_name: bt_name.to_string(),
+                    diff_ms: (c.d_ms * 10.0).round() / 10.0,
+                    extra_air_ms: (c.extra * 10.0).round() / 10.0,
+                    snr_lap: (c.lsnr * 10.0).round() / 10.0,
+                    snr_bt: (c.bsnr * 10.0).round() / 10.0,
+                    valid: in_cluster,
+                });
+            } else {
+                rounds.push(Test30sLatencyRound {
+                    round: (ri + 1) as u8,
+                    device_name: bt_name.to_string(),
+                    valid: false,
+                    ..Default::default()
+                });
+            }
+        }
+
+        (rounds, valid_diffs, verified)
+    }
+
     fn run_30s_test_worker(&self) {
         let _com = ComGuard::enter();
         let _pro = ProAudioGuard::enter();
@@ -6241,8 +6231,9 @@ impl AudioRouter {
         };
         self.set_test30_status(st.clone());
 
-        // Let active worker loops release WASAPI streams cleanly
-        thread::sleep(Duration::from_millis(120));
+        // Wait for active worker loop to release WASAPI streams cleanly
+        self.wait_for_worker_idle(800);
+        thread::sleep(Duration::from_millis(45));
         if self.test30_cancel.load(Ordering::Relaxed) || self.stop_requested.load(Ordering::Relaxed) {
             st.running = false;
             st.cancelled = true;
@@ -6256,7 +6247,8 @@ impl AudioRouter {
 
         let s = self.shared.lock().unwrap().settings.clone();
         let devs = {
-            let (fresh, def_id) = list_all_devices();
+            let (mut fresh, def_id) = list_all_devices();
+            apply_scanned_device_channels(&mut fresh, &s.scanned_device_channels);
             let mut g = self.shared.lock().unwrap();
             g.cached_devices = fresh.clone();
             g._default_render_id = def_id;
@@ -6335,27 +6327,25 @@ impl AudioRouter {
             }
         }
 
-        // Open every secondary physical speaker via SyncedEndpointOutput so all channels run together!
+        // Open non-BT wired secondaries cleanly; Bluetooth secondaries are isolated 1-at-a-time during Phase 1 & 2!
         struct TestSecDev {
             device_id: String,
-            device_name: String,
             is_bt: bool,
             output: SyncedEndpointOutput,
             buf: Vec<f32>,
             delay_l: FractionalDelayLine,
             delay_r: FractionalDelayLine,
         }
-        let mut secs: Vec<TestSecDev> = Vec::new();
+        let mut wired_secs: Vec<TestSecDev> = Vec::new();
         for (idx, (t, _)) in grouped.iter().enumerate() {
-            if idx == master_idx {
+            if idx == master_idx || t.is_bluetooth {
                 continue;
             }
             let mut out = SyncedEndpointOutput::new();
             if out.open_res(&en, &t.device_id, &s.latency_mode, TARGET_SAMPLE_RATE).is_ok() {
-                secs.push(TestSecDev {
+                wired_secs.push(TestSecDev {
                     device_id: t.device_id.clone(),
-                    device_name: t.device_name.clone(),
-                    is_bt: t.is_bluetooth,
+                    is_bt: false,
                     output: out,
                     buf: vec![0.0_f32; 4096],
                     delay_l: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
@@ -6363,8 +6353,15 @@ impl AudioRouter {
                 });
             }
         }
+        let bt_sec_list: Vec<(String, String)> = grouped
+            .iter()
+            .enumerate()
+            .filter(|(idx, (t, _))| *idx != master_idx && t.is_bluetooth)
+            .map(|(_, (t, _))| (t.device_id.clone(), t.device_name.clone()))
+            .collect();
+        let mut active_bt_sec: Option<TestSecDev> = None;
 
-        // Build dynamic channel frequency test steps matching the user's chosen channels
+        // Build dynamic channel frequency test steps matching ONLY the user's actual assigned channels
         let mut steps: Vec<(String, String, String, String, OutputBus, f64, bool)> = Vec::new();
         for t in &targets {
             let short = short_label_for_dev(&t.device_name);
@@ -6389,20 +6386,19 @@ impl AudioRouter {
                 SpeakerRole::MonoAll => add(&mut steps, &format!("Mono All ({short})"), t.output_bus, 1000.0, false),
             }
         }
-        // Repeat compact sweeps cleanly so Phase 1 lasts a thorough ~16 seconds
-        let base_steps = steps.clone();
-        while steps.len() < 8 && !base_steps.is_empty() {
-            for item in &base_steps {
-                if steps.len() >= 10 { break; }
-                steps.push(item.clone());
-            }
-        }
         if steps.len() > 14 {
             steps.truncate(14);
         }
-        let phase1_total_s = 16.0_f64;
-        let seg_dur_s = (phase1_total_s / (steps.len().max(1) as f64)).clamp(1.0, 2.2);
-        let eff_phase1_s = seg_dur_s * (steps.len() as f64);
+        let bt_eff_cnt = if master_target.is_bluetooth {
+            bt_sec_list.len() + 1
+        } else {
+            bt_sec_list.len()
+        };
+        let test_plan = compute_adaptive_test_plan(steps.len(), bt_eff_cnt, wired_secs.len());
+        let seg_dur_s = test_plan.seg_dur_s;
+        st.total_sec = test_plan.estimated_total_sec;
+        st.max_rounds_per_bt = test_plan.max_rounds_per_bt as u8;
+        self.set_test30_status(st.clone());
 
         let mut sub_xo = SubwooferCrossover::default();
         sub_xo.configure(TARGET_SAMPLE_RATE as f64, effective_woofer_cutoff_hz(&s));
@@ -6412,12 +6408,24 @@ impl AudioRouter {
         let mut phase_acc = 0.0_f64;
         let mut last_ui_push = Instant::now();
         let test_start = Instant::now();
-        let mut last_seg = usize::MAX;
-        let mut prev_step_glitches = 0u32;
+        let (mut accum_u, mut accum_o, mut accum_z) = (0u32, 0u32, 0u32);
+        let mut accum_max_ppm = 0.0_f64;
 
-        let collect_health = |secs: &[TestSecDev]| -> (u32, u32, u32, f64) {
-            let (mut u, mut o, mut z, mut max_abs_ppm) = (0u32, 0u32, 0u32, 0.0_f64);
-            for sd in secs {
+        let retire_bt = |slot: &mut Option<TestSecDev>, au: &mut u32, ao: &mut u32, az: &mut u32, ap: &mut f64| {
+            if let Some(mut sd) = slot.take() {
+                *au += sd.output.diag_underruns;
+                *ao += sd.output.diag_overruns;
+                *az += sd.output.diag_pad_zero;
+                let p = sd.output.drift_ppm();
+                if p.abs() > ap.abs() { *ap = p; }
+                sd.output.close();
+                thread::sleep(Duration::from_millis(35));
+            }
+        };
+
+        let collect_health = |wired: &[TestSecDev], active_bt: &Option<TestSecDev>, au: u32, ao: u32, az: u32, ap: f64| -> (u32, u32, u32, f64) {
+            let (mut u, mut o, mut z, mut max_abs_ppm) = (au, ao, az, ap);
+            for sd in wired.iter().chain(active_bt.iter()) {
                 if sd.is_bt {
                     u += sd.output.diag_underruns;
                     o += sd.output.diag_overruns;
@@ -6432,63 +6440,82 @@ impl AudioRouter {
         let cancelled = |this: &AudioRouter| -> bool {
             this.test30_cancel.load(Ordering::Relaxed) || this.stop_requested.load(Ordering::Relaxed)
         };
+        let mut dev_amps: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let has_mic = mic_opt.is_some();
 
-        // --- PHASE 1: Per-Channel Frequency & Noise Sweep (~16s) ---
+        // --- PHASE 1: Per-Channel Frequency & Noise Sweep (1 BT sink open at a time) ---
         st.phase = "freq".to_string();
         st.phase_label = "Phase 1/3 · Testing channels & frequencies…".to_string();
         self.set_test30_status(st.clone());
 
-        while !cancelled(self) {
-            let elapsed_s = test_start.elapsed().as_secs_f64();
-            if elapsed_s >= eff_phase1_s {
-                break;
-            }
-            let seg_idx = ((elapsed_s / seg_dur_s) as usize).min(steps.len() - 1);
-            if seg_idx != last_seg {
-                if last_seg != usize::MAX && last_seg < steps.len() {
-                    let (lbl, _did, dname, role_s, _bus, tgt_hz, is_sub) = &steps[last_seg];
-                    let (u, o, z, _ppm) = collect_health(&secs);
-                    let cur_g = u + o + z;
-                    let seg_g = cur_g.saturating_sub(prev_step_glitches);
-                    prev_step_glitches = cur_g;
-                    let (meas_hz, snr_db, spikes) = if mic_opt.is_some() {
-                        analyze_tone_48k(&mic_seg, *tgt_hz)
-                    } else {
-                        (*tgt_hz, 0.0, 0)
-                    };
-                    let err_hz = (meas_hz - *tgt_hz).abs();
-                    // Tiny sub/cube harmonics can dominate raw peak while fund SNR is strong; mark passed cleanly when glitch-free & strong
-                    let ok = if mic_opt.is_some() {
-                        seg_g == 0 && (err_hz <= 4.0 && snr_db >= 15.0 || snr_db >= 35.0)
-                    } else {
-                        seg_g == 0
-                    };
-                    st.latest_measured_hz = (meas_hz * 100.0).round() / 100.0;
-                    st.latest_snr_db = (snr_db * 10.0).round() / 10.0;
-                    st.channel_results.push(Test30sChannelResult {
-                        channel_label: lbl.clone(),
-                        device_name: dname.clone(),
-                        role_short: role_s.clone(),
-                        target_hz: *tgt_hz,
-                        measured_hz: st.latest_measured_hz,
-                        freq_err_hz: (err_hz * 100.0).round() / 100.0,
-                        snr_db: st.latest_snr_db,
-                        spikes,
-                        bt_glitches: seg_g,
-                        passed: ok,
-                        is_sub: *is_sub,
-                    });
+        let mut cur_seg = 0usize;
+        let mut prepared_seg = usize::MAX;
+        let mut seg_start = Instant::now();
+        let mut prev_step_glitches = 0u32;
+
+        while !cancelled(self) && cur_seg < steps.len() {
+            if prepared_seg != cur_seg {
+                let active_id = &steps[cur_seg].1;
+                let need_bt_sec = bt_sec_list
+                    .iter()
+                    .find(|(bid, _)| bid.eq_ignore_ascii_case(active_id))
+                    .cloned();
+                match need_bt_sec {
+                    Some((bid, _)) => {
+                        if active_bt_sec
+                            .as_ref()
+                            .map(|sd| !sd.device_id.eq_ignore_ascii_case(&bid))
+                            .unwrap_or(true)
+                        {
+                            retire_bt(
+                                &mut active_bt_sec,
+                                &mut accum_u,
+                                &mut accum_o,
+                                &mut accum_z,
+                                &mut accum_max_ppm,
+                            );
+                            let mut out = SyncedEndpointOutput::new();
+                            if out.open_res(&en, &bid, &s.latency_mode, TARGET_SAMPLE_RATE).is_ok() {
+                                active_bt_sec = Some(TestSecDev {
+                                    device_id: bid,
+                                    is_bt: true,
+                                    output: out,
+                                    buf: vec![0.0_f32; 4096],
+                                    delay_l: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                                    delay_r: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        retire_bt(
+                            &mut active_bt_sec,
+                            &mut accum_u,
+                            &mut accum_o,
+                            &mut accum_z,
+                            &mut accum_max_ppm,
+                        );
+                    }
+                }
+                if let Some(ref mut m) = mic_opt {
+                    drain_mic_mono_48k(m, &mut mic_raw, &mut mic_seg);
                 }
                 mic_seg.clear();
-                last_seg = seg_idx;
                 sub_xo.reset();
-                st.active_channel = steps[seg_idx].0.clone();
-                st.active_target_hz = steps[seg_idx].5;
+                let (u0, o0, z0, _) = collect_health(&wired_secs, &active_bt_sec, accum_u, accum_o, accum_z, accum_max_ppm);
+                prev_step_glitches = u0 + o0 + z0;
+                prepared_seg = cur_seg;
+                seg_start = Instant::now();
+                st.active_channel = steps[cur_seg].0.clone();
+                st.active_target_hz = steps[cur_seg].5;
+                self.set_test30_status(st.clone());
             }
+
             if let Some(ref mut m) = mic_opt {
                 drain_mic_mono_48k(m, &mut mic_raw, &mut mic_seg);
             }
 
+            let seg_pos = seg_start.elapsed().as_secs_f64();
             let pad = unsafe { master_c.client.GetCurrentPadding().unwrap_or(0) };
             let write_dev = max_master_pad.saturating_sub(pad).min(master_c.buf_frames.saturating_sub(pad)) as usize;
             let frames = if master_resamp.needs_resample() {
@@ -6499,12 +6526,15 @@ impl AudioRouter {
             if frames > 0 {
                 if master_buf.len() < frames * 2 { master_buf.resize(frames * 4, 0.0); }
                 master_buf[..frames * 2].fill(0.0);
-                for sd in &mut secs {
+                for sd in &mut wired_secs {
                     if sd.buf.len() < frames * 2 { sd.buf.resize(frames * 4, 0.0); }
                     sd.buf[..frames * 2].fill(0.0);
                 }
-                let (_lbl, active_id, _dname, _rs, active_bus, cur_hz, is_sub) = &steps[seg_idx];
-                let seg_pos = elapsed_s - (seg_idx as f64) * seg_dur_s;
+                if let Some(ref mut btsd) = active_bt_sec {
+                    if btsd.buf.len() < frames * 2 { btsd.buf.resize(frames * 4, 0.0); }
+                    btsd.buf[..frames * 2].fill(0.0);
+                }
+                let (_lbl, active_id, _dname, _rs, active_bus, cur_hz, is_sub) = &steps[cur_seg];
                 let ramp = if seg_pos < 0.03 {
                     (seg_pos / 0.03) as f32
                 } else if seg_pos > seg_dur_s - 0.03 {
@@ -6514,9 +6544,9 @@ impl AudioRouter {
                 };
                 for i in 0..frames {
                     phase_acc += 2.0 * PI * cur_hz / (TARGET_SAMPLE_RATE as f64);
-                    let raw = (phase_acc.sin() * (if *is_sub { 0.42 } else { 0.46 }) * ramp as f64) as f32;
+                    let raw = (phase_acc.sin() * (if *is_sub { 0.55 } else { 0.62 }) * ramp as f64) as f32;
                     let sig = if *is_sub {
-                        soft_limit(sub_xo.process_mono_mode(raw, s.strict_sub_only) * 1.4, true)
+                        soft_limit(sub_xo.process_mono_mode(raw, s.strict_sub_only) * 1.45, true)
                     } else {
                         raw
                     };
@@ -6524,8 +6554,13 @@ impl AudioRouter {
                     if active_id.eq_ignore_ascii_case(&master_target.device_id) {
                         master_buf[i * 2] = ol;
                         master_buf[i * 2 + 1] = or_;
+                    } else if let Some(ref mut btsd) = active_bt_sec {
+                        if btsd.device_id.eq_ignore_ascii_case(active_id) {
+                            btsd.buf[i * 2] = ol;
+                            btsd.buf[i * 2 + 1] = or_;
+                        }
                     } else {
-                        for sd in &mut secs {
+                        for sd in &mut wired_secs {
                             if sd.device_id.eq_ignore_ascii_case(active_id) {
                                 sd.buf[i * 2] = ol;
                                 sd.buf[i * 2 + 1] = or_;
@@ -6533,36 +6568,57 @@ impl AudioRouter {
                         }
                     }
                 }
-                unsafe {
-                    if master_resamp.needs_resample() {
-                        master_resamp.push_48k(&master_buf, frames);
-                        let sl = master_resamp.take_dev_slice(write_dev);
-                        let cnt = sl.len() / 2;
-                        if cnt > 0 {
-                            if let Ok(p) = master_c.render.GetBuffer(cnt as u32) {
-                                if !p.is_null() {
-                                    ptr::copy_nonoverlapping(sl.as_ptr(), p as *mut f32, cnt * 2);
-                                    let _ = master_c.render.ReleaseBuffer(cnt as u32, 0);
-                                }
-                            }
-                        }
-                    } else if let Ok(p) = master_c.render.GetBuffer(frames as u32) {
-                        if !p.is_null() {
-                            ptr::copy_nonoverlapping(master_buf.as_ptr(), p as *mut f32, frames * 2);
-                            let _ = master_c.render.ReleaseBuffer(frames as u32, 0);
-                        }
-                    }
-                }
-                for sd in &mut secs {
+                Self::write_30s_master_frames(&master_c, &mut master_resamp, &master_buf, frames, write_dev);
+                for sd in &mut wired_secs {
                     sd.output.push_and_drain(&sd.buf, frames);
                 }
+                if let Some(ref mut btsd) = active_bt_sec {
+                    btsd.output.push_and_drain(&btsd.buf, frames);
+                }
             } else {
-                for sd in &mut secs { sd.output.service_if_low(); }
+                for sd in &mut wired_secs { sd.output.service_if_low(); }
+                if let Some(ref mut btsd) = active_bt_sec { btsd.output.service_if_low(); }
             }
-            if last_ui_push.elapsed() >= Duration::from_millis(80) {
+
+            if seg_pos >= seg_dur_s {
+                let (lbl, did, dname, role_s, _bus, tgt_hz, is_sub) = &steps[cur_seg];
+                let (u, o, z, _ppm) = collect_health(&wired_secs, &active_bt_sec, accum_u, accum_o, accum_z, accum_max_ppm);
+                let cur_g = u + o + z;
+                let seg_g = cur_g.saturating_sub(prev_step_glitches);
+                let (meas_hz, snr_db, spikes, tone_amp) = if has_mic {
+                    analyze_tone_48k_full(&mic_seg, *tgt_hz)
+                } else {
+                    (*tgt_hz, 0.0, 0, 0.0)
+                };
+                if has_mic && !*is_sub && tone_amp > 1e-5 {
+                    dev_amps.entry(did.to_ascii_lowercase()).or_default().push(tone_amp);
+                }
+                let err_hz = (meas_hz - *tgt_hz).abs();
+                let ok = if has_mic {
+                    seg_g == 0 && ((err_hz <= 4.5 && snr_db >= 14.0) || snr_db >= 22.0)
+                } else {
+                    seg_g == 0
+                };
+                st.latest_measured_hz = (meas_hz * 100.0).round() / 100.0;
+                st.latest_snr_db = (snr_db * 10.0).round() / 10.0;
+                st.channel_results.push(Test30sChannelResult {
+                    channel_label: lbl.clone(),
+                    device_name: dname.clone(),
+                    role_short: role_s.clone(),
+                    target_hz: *tgt_hz,
+                    measured_hz: st.latest_measured_hz,
+                    freq_err_hz: (err_hz * 100.0).round() / 100.0,
+                    snr_db: st.latest_snr_db,
+                    spikes,
+                    bt_glitches: seg_g,
+                    passed: ok,
+                    is_sub: *is_sub,
+                });
+                cur_seg += 1;
+            } else if last_ui_push.elapsed() >= Duration::from_millis(80) {
                 last_ui_push = Instant::now();
-                let (u, o, z, ppm) = collect_health(&secs);
-                st.elapsed_sec = elapsed_s.min(30.0);
+                let (u, o, z, ppm) = collect_health(&wired_secs, &active_bt_sec, accum_u, accum_o, accum_z, accum_max_ppm);
+                st.elapsed_sec = test_start.elapsed().as_secs_f64().min(st.total_sec.max(45.0));
                 st.underruns = u;
                 st.overruns = o;
                 st.pad_zero_hits = z;
@@ -6571,45 +6627,16 @@ impl AudioRouter {
             }
             if let Some(ref ev) = master_c.event { ev.wait(8); } else { thread::sleep(Duration::from_millis(2)); }
         }
-        // Finalize last Phase 1 channel step
-        if !cancelled(self) && last_seg != usize::MAX && last_seg < steps.len() {
-            let (lbl, _did, dname, role_s, _bus, tgt_hz, is_sub) = &steps[last_seg];
-            let (u, o, z, _ppm) = collect_health(&secs);
-            let cur_g = u + o + z;
-            let seg_g = cur_g.saturating_sub(prev_step_glitches);
-            let (meas_hz, snr_db, spikes) = if mic_opt.is_some() { analyze_tone_48k(&mic_seg, *tgt_hz) } else { (*tgt_hz, 0.0, 0) };
-            let err_hz = (meas_hz - *tgt_hz).abs();
-            let ok = if mic_opt.is_some() {
-                seg_g == 0 && (err_hz <= 4.0 && snr_db >= 15.0 || snr_db >= 35.0)
-            } else {
-                seg_g == 0
-            };
-            st.latest_measured_hz = (meas_hz * 100.0).round() / 100.0;
-            st.latest_snr_db = (snr_db * 10.0).round() / 10.0;
-            st.channel_results.push(Test30sChannelResult {
-                channel_label: lbl.clone(),
-                device_name: dname.clone(),
-                role_short: role_s.clone(),
-                target_hz: *tgt_hz,
-                measured_hz: st.latest_measured_hz,
-                freq_err_hz: (err_hz * 100.0).round() / 100.0,
-                snr_db: st.latest_snr_db,
-                spikes,
-                bt_glitches: seg_g,
-                passed: ok,
-                is_sub: *is_sub,
-            });
-        }
+        retire_bt(&mut active_bt_sec, &mut accum_u, &mut accum_o, &mut accum_z, &mut accum_max_ppm);
 
-        // --- PHASE 2: Continuous Steady-State Latency Rounds (~8s, no Stop/Reset/Start dropouts!) ---
+        // --- PHASE 2: Isolated 1-BT-at-a-Time Early-Lock Latency Rounds (stop early on <= 4 ms spread) ---
         let mut new_offsets = s.calibrated_device_offsets_ms.clone();
-        let bt_sec_indices: Vec<usize> = secs.iter().enumerate().filter(|(_, sd)| sd.is_bt).map(|(i, _)| i).collect();
         let mut all_diffs: Vec<f64> = Vec::new();
-        let mut bt_extras_map: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let mut bt_verified_map: BTreeMap<String, (f64, f64, usize)> = BTreeMap::new();
 
-        if !cancelled(self) && mic_opt.is_some() && !master_target.is_bluetooth && !bt_sec_indices.is_empty() {
+        if !cancelled(self) && mic_opt.is_some() && !master_target.is_bluetooth && !bt_sec_list.is_empty() {
             st.phase = "latency".to_string();
-            st.phase_label = "Phase 2/3 · Measuring uninterrupted Bluetooth latency…".to_string();
+            st.phase_label = "Phase 2/3 · Locking Bluetooth latency (stops early once tight)…".to_string();
             st.active_target_hz = 0.0;
             self.set_test30_status(st.clone());
 
@@ -6624,29 +6651,60 @@ impl AudioRouter {
                 }
                 v
             };
-            let bt_chirp = make_chirp(700.0, 2100.0, 0.80);
-            let lap_chirp = make_chirp(2600.0, 5200.0, 0.65);
-            let rounds_per_bt = if bt_sec_indices.len() == 1 { 5usize } else { 3usize };
+            let bt_chirp = make_chirp(700.0, 2100.0, 0.85);
+            let lap_chirp = make_chirp(2600.0, 5200.0, 0.85);
+            let rounds_per_bt = test_plan.max_rounds_per_bt.max(3);
             let wired_q_ms = (max_master_pad as f64 * 1000.0) / (TARGET_SAMPLE_RATE as f64);
             let wired_stream_ms = master_c.reported_stream_latency_ms;
 
-            for &bt_i in &bt_sec_indices {
+            for (bt_id, bt_full_name) in &bt_sec_list {
                 if cancelled(self) { break; }
-                let bt_name = short_label_for_dev(&secs[bt_i].device_name);
-                let bt_id = secs[bt_i].device_id.clone();
-                let bt_q_ms = secs[bt_i].output.target_queue_ms();
-                let bt_stream_ms = secs[bt_i].output.reported_stream_ms();
-                st.active_channel = format!("Latency: {bt_name}");
+                let bt_name = short_label_for_dev(bt_full_name);
+                st.active_channel = format!("Locking: {bt_name}");
                 self.set_test30_status(st.clone());
 
-                let mut mic_lat = Vec::with_capacity(48000 * 7);
-                let spacing = 57600usize; // 1.2s between rounds
-                let first_ft = 19200usize; // 0.4s lead-in
+                let mut bt_out = SyncedEndpointOutput::new();
+                if bt_out.open_res(&en, bt_id, &s.latency_mode, TARGET_SAMPLE_RATE).is_err() {
+                    st.quiet_mic_bt_names.push(bt_name.clone());
+                    for ri in 0..3 {
+                        st.latency_rounds.push(Test30sLatencyRound {
+                            round: (ri + 1) as u8,
+                            device_name: bt_name.clone(),
+                            valid: false,
+                            ..Default::default()
+                        });
+                    }
+                    self.set_test30_status(st.clone());
+                    continue;
+                }
+                let mut bt_sd = Some(TestSecDev {
+                    device_id: bt_id.clone(),
+                    is_bt: true,
+                    output: bt_out,
+                    buf: vec![0.0_f32; 4096],
+                    delay_l: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                    delay_r: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                });
+                let bt_q_ms = bt_sd.as_ref().unwrap().output.target_queue_ms();
+                let bt_stream_ms = bt_sd.as_ref().unwrap().output.reported_stream_ms();
+
+                if let Some(ref mut m) = mic_opt {
+                    unsafe {
+                        let _ = m.client.Stop();
+                        let _ = m.client.Reset();
+                        let _ = m.client.Start();
+                    }
+                }
+                let mut mic_lat = Vec::with_capacity(48000 * 9);
+                let spacing = 50400usize; // 1.05s between rounds
+                let first_ft = 21600usize; // 0.45s clean lead-in
                 let fire_ts: Vec<usize> = (0..rounds_per_bt).map(|k| first_ft + k * spacing).collect();
                 let total_frames = first_ft + rounds_per_bt * spacing;
                 let mut pos = 0usize;
+                let mut checked_rounds = 0usize;
+                let mut dev_early_exit = false;
                 let p2_start = Instant::now();
-                let max_p2_s = (rounds_per_bt as f64) * 1.45 + 1.5;
+                let max_p2_s = (rounds_per_bt as f64) * 1.25 + 1.8;
 
                 while !cancelled(self) && pos < total_frames && p2_start.elapsed().as_secs_f64() < max_p2_s {
                     if let Some(ref mut m) = mic_opt {
@@ -6660,10 +6718,12 @@ impl AudioRouter {
                     if frames > 0 {
                         if master_buf.len() < frames * 2 { master_buf.resize(frames * 4, 0.0); }
                         master_buf[..frames * 2].fill(0.0);
-                        for sd in &mut secs {
+                        for sd in &mut wired_secs {
                             if sd.buf.len() < frames * 2 { sd.buf.resize(frames * 4, 0.0); }
                             sd.buf[..frames * 2].fill(0.0);
                         }
+                        let btsd = bt_sd.as_mut().unwrap();
+                        if btsd.buf.len() < frames * 2 { btsd.buf.resize(frames * 4, 0.0); }
                         for i in 0..frames {
                             let g = pos + i;
                             let mut lv = 0.0_f32;
@@ -6674,26 +6734,52 @@ impl AudioRouter {
                             }
                             master_buf[i * 2] = lv;
                             master_buf[i * 2 + 1] = lv;
-                            secs[bt_i].buf[i * 2] = bv;
-                            secs[bt_i].buf[i * 2 + 1] = bv;
+                            btsd.buf[i * 2] = bv;
+                            btsd.buf[i * 2 + 1] = bv;
                         }
-                        unsafe {
-                            if let Ok(p) = master_c.render.GetBuffer(frames as u32) {
-                                if !p.is_null() {
-                                    ptr::copy_nonoverlapping(master_buf.as_ptr(), p as *mut f32, frames * 2);
-                                    let _ = master_c.render.ReleaseBuffer(frames as u32, 0);
-                                }
-                            }
-                        }
-                        for sd in &mut secs { sd.output.push_and_drain(&sd.buf, frames); }
+                        Self::write_30s_master_frames(&master_c, &mut master_resamp, &master_buf, frames, write_dev);
+                        for sd in &mut wired_secs { sd.output.push_and_drain(&sd.buf, frames); }
+                        btsd.output.push_and_drain(&btsd.buf, frames);
                         pos += frames;
                     } else {
-                        for sd in &mut secs { sd.output.service_if_low(); }
+                        for sd in &mut wired_secs { sd.output.service_if_low(); }
+                        if let Some(ref mut btsd) = bt_sd { btsd.output.service_if_low(); }
+                    }
+                    while checked_rounds < fire_ts.len() && pos >= fire_ts[checked_rounds] + 25200 {
+                        let slice_len = (checked_rounds + 1).min(fire_ts.len());
+                        let (r_so_far, _d_so_far, ver_so_far) = Self::extract_verified_bt_latency_rounds(
+                            &mic_lat,
+                            &lap_chirp,
+                            &bt_chirp,
+                            &fire_ts[..slice_len],
+                            &bt_name,
+                            wired_q_ms,
+                            wired_stream_ms,
+                            bt_q_ms,
+                            bt_stream_ms,
+                        );
+                        checked_rounds += 1;
+                        if let Some((_, spread, cnt)) = ver_so_far {
+                            if cnt >= 3 && spread <= 4.0 {
+                                st.converged_early = true;
+                                dev_early_exit = true;
+                                st.phase_label = format!("Locked {bt_name} in {checked_rounds} rounds (±{:.1} ms)!", spread * 0.5);
+                                self.set_test30_status(st.clone());
+                                break;
+                            }
+                        } else if checked_rounds >= 3 && !r_so_far.iter().any(|r| r.valid) {
+                            // Quiet in-ear earbud / silent speaker missed all 3 initial chirps — bail early
+                            dev_early_exit = true;
+                            break;
+                        }
+                    }
+                    if dev_early_exit {
+                        break;
                     }
                     if last_ui_push.elapsed() >= Duration::from_millis(80) {
                         last_ui_push = Instant::now();
-                        let (u, o, z, ppm) = collect_health(&secs);
-                        st.elapsed_sec = test_start.elapsed().as_secs_f64().min(29.0);
+                        let (u, o, z, ppm) = collect_health(&wired_secs, &bt_sd, accum_u, accum_o, accum_z, accum_max_ppm);
+                        st.elapsed_sec = test_start.elapsed().as_secs_f64().min(st.total_sec.max(45.0));
                         st.underruns = u;
                         st.overruns = o;
                         st.pad_zero_hits = z;
@@ -6703,89 +6789,62 @@ impl AudioRouter {
                     if let Some(ref ev) = master_c.event { ev.wait(8); } else { thread::sleep(Duration::from_millis(2)); }
                 }
 
-                // Analyze all captured chirp rounds cleanly
-                let find_in_win = |buf: &[f32], sig: &[f32], lo: usize, hi: usize| -> Option<(f64, f64)> {
-                    let hi = hi.min(buf.len().saturating_sub(sig.len()));
-                    if lo >= hi { return None; }
-                    let mut best = (lo, 0.0_f64);
-                    let mut sum_sq = 0.0_f64;
-                    let mut cnt = 0usize;
-                    for i in (lo..hi).step_by(4) {
-                        let mut dot = 0.0_f64;
-                        for j in (0..sig.len()).step_by(2) {
-                            dot += (buf[i + j] as f64) * (sig[j] as f64);
-                        }
-                        let a = dot.abs();
-                        sum_sq += a * a;
-                        cnt += 1;
-                        if a > best.1 { best = (i, a); }
-                    }
-                    let rms = if cnt > 0 { (sum_sq / cnt as f64).sqrt() } else { 1e-6 };
-                    let snr = best.1 / rms.max(1e-6);
-                    if snr < 3.5 { return None; }
-                    Some((best.0 as f64 * 1000.0 / 48000.0, snr))
-                };
-                for (ri, &ft) in fire_ts.iter().enumerate() {
-                    let lo = ft.saturating_sub(14400);
-                    let hi = ft + 36000;
-                    let lap_hit = find_in_win(&mic_lat, &lap_chirp, lo, hi);
-                    let bt_hit = lap_hit.and_then(|(lm, _)| {
-                        let li = (lm * 48.0) as usize;
-                        find_in_win(&mic_lat, &bt_chirp, li, li + 24000)
-                    });
-                    if let (Some((lm, lsnr)), Some((bm, bsnr))) = (lap_hit, bt_hit) {
-                        let d_ms = bm - lm;
-                        let extra = (d_ms + wired_q_ms + wired_stream_ms - bt_q_ms - bt_stream_ms).clamp(15.0, 420.0);
-                        all_diffs.push(d_ms);
-                        bt_extras_map.entry(bt_id.clone()).or_default().push(extra);
-                        st.latency_rounds.push(Test30sLatencyRound {
-                            round: (ri + 1) as u8,
-                            device_name: bt_name.clone(),
-                            diff_ms: (d_ms * 10.0).round() / 10.0,
-                            extra_air_ms: (extra * 10.0).round() / 10.0,
-                            snr_lap: (lsnr * 10.0).round() / 10.0,
-                            snr_bt: (bsnr * 10.0).round() / 10.0,
-                            valid: true,
-                        });
-                    } else {
-                        st.latency_rounds.push(Test30sLatencyRound {
-                            round: (ri + 1) as u8,
-                            device_name: bt_name.clone(),
-                            valid: false,
-                            ..Default::default()
-                        });
-                    }
+                retire_bt(&mut bt_sd, &mut accum_u, &mut accum_o, &mut accum_z, &mut accum_max_ppm);
+
+                let used_cnt = fire_ts
+                    .iter()
+                    .filter(|&&ft| pos >= ft + 22000)
+                    .count()
+                    .max(1)
+                    .min(fire_ts.len());
+                let (mut dev_rounds, mut dev_diffs, verified_opt) = Self::extract_verified_bt_latency_rounds(
+                    &mic_lat,
+                    &lap_chirp,
+                    &bt_chirp,
+                    &fire_ts[..used_cnt],
+                    &bt_name,
+                    wired_q_ms,
+                    wired_stream_ms,
+                    bt_q_ms,
+                    bt_stream_ms,
+                );
+                st.latency_rounds.append(&mut dev_rounds);
+                all_diffs.append(&mut dev_diffs);
+                if let Some(ver) = verified_opt {
+                    bt_verified_map.insert(bt_id.clone(), ver);
+                } else {
+                    st.quiet_mic_bt_names.push(bt_name.clone());
                 }
                 self.set_test30_status(st.clone());
             }
         } else if !cancelled(self) {
-            // Wired-only, BT-only, or no-mic fallback: keep streams warm for stability verification (~4s)
             st.phase = "latency".to_string();
             st.phase_label = "Phase 2/3 · Verifying clock & buffer stability…".to_string();
             st.active_channel = "All Connected".to_string();
             self.set_test30_status(st.clone());
+            if master_target.is_bluetooth && !bt_sec_list.is_empty() {
+                for (_, nm) in &bt_sec_list {
+                    st.quiet_mic_bt_names.push(short_label_for_dev(nm));
+                }
+            }
             let p2 = Instant::now();
-            while !cancelled(self) && p2.elapsed() < Duration::from_secs(4) {
+            while !cancelled(self) && p2.elapsed() < Duration::from_secs_f64(test_plan.wired_only_verify_s) {
                 let pad = unsafe { master_c.client.GetCurrentPadding().unwrap_or(0) };
                 let write_dev = max_master_pad.saturating_sub(pad).min(master_c.buf_frames.saturating_sub(pad)) as usize;
-                if write_dev > 0 {
-                    if master_buf.len() < write_dev * 2 { master_buf.resize(write_dev * 4, 0.0); }
-                    master_buf[..write_dev * 2].fill(0.0);
-                    unsafe {
-                        if let Ok(p) = master_c.render.GetBuffer(write_dev as u32) {
-                            if !p.is_null() {
-                                ptr::copy_nonoverlapping(master_buf.as_ptr(), p as *mut f32, write_dev * 2);
-                                let _ = master_c.render.ReleaseBuffer(write_dev as u32, 0);
-                            }
-                        }
-                    }
-                    for sd in &mut secs {
-                        if sd.buf.len() < write_dev * 2 { sd.buf.resize(write_dev * 4, 0.0); }
-                        sd.buf[..write_dev * 2].fill(0.0);
-                        sd.output.push_and_drain(&sd.buf, write_dev);
+                let frames = if master_resamp.needs_resample() {
+                    if write_dev > 0 { master_resamp.src_frames_for_dev(write_dev) } else { 0 }
+                } else { write_dev };
+                if frames > 0 {
+                    if master_buf.len() < frames * 2 { master_buf.resize(frames * 4, 0.0); }
+                    master_buf[..frames * 2].fill(0.0);
+                    Self::write_30s_master_frames(&master_c, &mut master_resamp, &master_buf, frames, write_dev);
+                    for sd in &mut wired_secs {
+                        if sd.buf.len() < frames * 2 { sd.buf.resize(frames * 4, 0.0); }
+                        sd.buf[..frames * 2].fill(0.0);
+                        sd.output.push_and_drain(&sd.buf, frames);
                     }
                 }
-                st.elapsed_sec = test_start.elapsed().as_secs_f64().min(29.0);
+                st.elapsed_sec = test_start.elapsed().as_secs_f64().min(st.total_sec.max(45.0));
                 self.set_test30_status(st.clone());
                 thread::sleep(Duration::from_millis(6));
             }
@@ -6795,10 +6854,11 @@ impl AudioRouter {
         let mut new_mode_opt: Option<String> = None;
         let mut new_xo_opt: Option<f64> = None;
         let mut any_offset_updated = false;
+        let mut verify_secs: Vec<TestSecDev> = wired_secs;
         if !cancelled(self) {
             st.phase = "adjust".to_string();
             st.phase_label = "Phase 3/3 · Auto-adjusting latency & safety settings…".to_string();
-            let (u, o, z, ppm) = collect_health(&secs);
+            let (u, o, z, ppm) = collect_health(&verify_secs, &None, accum_u, accum_o, accum_z, accum_max_ppm);
             st.underruns = u;
             st.overruns = o;
             st.pad_zero_hits = z;
@@ -6810,17 +6870,31 @@ impl AudioRouter {
                 st.mean_diff_ms = ((all_diffs.iter().sum::<f64>() / all_diffs.len() as f64) * 10.0).round() / 10.0;
                 st.jitter_ms = ((max_d - min_d) * 10.0).round() / 10.0;
             }
-            for (bt_id, vals) in &bt_extras_map {
-                if vals.len() >= 2 {
-                    let mean_e = ((vals.iter().sum::<f64>() / vals.len() as f64) * 10.0).round() / 10.0;
-                    new_offsets.insert(bt_id.clone(), mean_e.clamp(15.0, 420.0));
-                    any_offset_updated = true;
-                    let nm = secs.iter().find(|sd| sd.device_id == *bt_id).map(|sd| short_label_for_dev(&sd.device_name)).unwrap_or_else(|| "Bluetooth".to_string());
-                    st.adjustments.push(format!("Aligned {nm} offset → {mean_e:.1} ms ({} rounds)", vals.len()));
-                }
+            for (bt_id, &(mean_e, spread, cnt)) in &bt_verified_map {
+                new_offsets.insert(bt_id.clone(), mean_e);
+                any_offset_updated = true;
+                let nm = grouped
+                    .iter()
+                    .find(|(t, _)| t.device_id == *bt_id)
+                    .map(|(t, _)| short_label_for_dev(&t.device_name))
+                    .unwrap_or_else(|| "Bluetooth".to_string());
+                st.adjustments.push(format!(
+                    "Aligned {nm} offset → {mean_e:.1} ms ({cnt} clean rounds, ±{:.1} ms spread)",
+                    spread * 0.5
+                ));
+            }
+            if !st.quiet_mic_bt_names.is_empty() {
+                st.adjustments.push(format!(
+                    "Hold 1 earbud near mic or use BT Delay Fine-Tune with Sync Clap for: {}",
+                    st.quiet_mic_bt_names.join(", ")
+                ));
+            } else if !bt_sec_list.is_empty() && !any_offset_updated {
+                st.adjustments.push(
+                    "Kept existing BT offset (mic chirp too quiet or noisy to verify cleanly)".to_string(),
+                );
             }
             let total_glitches = u + o + z;
-            if total_glitches > 0 && !bt_sec_indices.is_empty() {
+            if total_glitches > 0 && !bt_sec_list.is_empty() {
                 let upgraded = match s.latency_mode.as_str() {
                     "ultra" | "low" => Some("balanced"),
                     "balanced" => Some("smooth"),
@@ -6831,7 +6905,7 @@ impl AudioRouter {
                     st.recommended_latency_mode = m.to_string();
                     st.adjustments.push(format!("Upgraded sync buffer → {} (detected {total_glitches} BT glitches)", m));
                 }
-            } else if !bt_sec_indices.is_empty() {
+            } else if !bt_sec_list.is_empty() {
                 st.recommended_latency_mode = s.latency_mode.clone();
                 st.adjustments.push(format!("BT buffer {} clean (0 underruns, 0 drops)", s.latency_mode));
             }
@@ -6841,17 +6915,36 @@ impl AudioRouter {
                 st.adjustments.push("Clamped strict subwoofer cutoff → 88 Hz (boom-only)".to_string());
             }
 
-            // Build summary + push pending adjustment immediately
+            let rec_routing = crate::models::recommended_routing_preset_for_setup(&s);
+            st.adjustments.push(format!(
+                "Matched 5.1/7.1 channel routing → {}",
+                rec_routing.label()
+            ));
+            let split_fr = has_split_front_speakers(&targets);
+            let lap_makeup_gain = compute_laptop_makeup_gain_db(&s, &devs, &targets, &dev_amps, split_fr);
+            if let Some((_, _, boost_db)) = lap_makeup_gain {
+                st.adjustments.push(format!(
+                    "Balanced quiet laptop speaker → {boost_db:+.1} dB to match external/BT"
+                ));
+            }
+            st.adjustments.push(
+                "Locked calibrated Sync, Routing & Sub values against accidental edits".to_string(),
+            );
+
             let pass_cnt = st.channel_results.iter().filter(|r| r.passed).count();
             let tot_cnt = st.channel_results.len();
+            let lock_tag = if st.converged_early { " · Early Lock" } else { "" };
             let summary = if any_offset_updated {
                 format!(
-                    "30s Test done: {pass_cnt}/{tot_cnt} checks clean · Synced BT ({:.1} ms jitter) · {} glitches",
-                    st.jitter_ms, total_glitches
+                    "Sync test done: {pass_cnt}/{tot_cnt} checks clean · {} · Synced BT ({:.1} ms jitter{lock_tag}) · {} glitches",
+                    rec_routing.label(),
+                    st.jitter_ms,
+                    total_glitches
                 )
             } else {
                 format!(
-                    "30s Test done: {pass_cnt}/{tot_cnt} checks clean · {} glitches",
+                    "Sync test done: {pass_cnt}/{tot_cnt} checks clean · {} · {} glitches",
+                    rec_routing.label(),
                     total_glitches
                 )
             };
@@ -6872,10 +6965,19 @@ impl AudioRouter {
                 if let Some(xo) = new_xo_opt {
                     g.settings.woofer_crossover_hz = xo;
                 }
+                if let Some((ref lap_id, lap_role, gain_db)) = lap_makeup_gain {
+                    apply_laptop_makeup_to_settings(&mut g.settings, lap_id, lap_role, gain_db, split_fr);
+                }
+                crate::models::apply_routing_preset_to_settings(&mut g.settings, rec_routing);
+                g.settings.test_calibration_locked = true;
+                g.settings.test_calibrated_summary = summary.clone();
                 g.pending_test30 = Some(Test30sAdjustment {
                     calibrated_offsets_ms: new_offsets.clone(),
                     latency_mode: new_mode_opt.clone(),
                     woofer_crossover_hz: new_xo_opt,
+                    routing_preset: Some(rec_routing),
+                    laptop_makeup_gain: lap_makeup_gain,
+                    lock_calibrated_values: true,
                     reset_manual_trims: any_offset_updated,
                     summary,
                 });
@@ -6889,6 +6991,20 @@ impl AudioRouter {
             st.active_target_hz = 659.25;
             self.set_test30_status(st.clone());
 
+            for (bt_id, _) in &bt_sec_list {
+                let mut out = SyncedEndpointOutput::new();
+                if out.open_res(&en, bt_id, &s.latency_mode, TARGET_SAMPLE_RATE).is_ok() {
+                    verify_secs.push(TestSecDev {
+                        device_id: bt_id.clone(),
+                        is_bt: true,
+                        output: out,
+                        buf: vec![0.0_f32; 4096],
+                        delay_l: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                        delay_r: FractionalDelayLine::new(MAX_DELAY_SAMPLES),
+                    });
+                }
+            }
+
             let master_q_ms = (max_master_pad as f64 * 1000.0) / (master_c.dev_sr.max(8000) as f64);
             let master_ep = EndpointTimingInput {
                 active: true,
@@ -6899,8 +7015,8 @@ impl AudioRouter {
             };
             let (m_extra, _) = estimated_extra_hw_ms(&master_ep, &new_offsets);
             let mut floor_ms = master_ep.queue_ms + master_ep.reported_stream_ms + m_extra;
-            let mut sec_paths = Vec::with_capacity(secs.len());
-            for sd in &secs {
+            let mut sec_paths = Vec::with_capacity(verify_secs.len());
+            for sd in &verify_secs {
                 let ep_in = EndpointTimingInput {
                     active: true,
                     device_id: sd.device_id.clone(),
@@ -6917,7 +7033,7 @@ impl AudioRouter {
             let mut master_dl = FractionalDelayLine::new(MAX_DELAY_SAMPLES);
             let mut verify_pos = 0usize;
             let verify_start = Instant::now();
-            let remain_s = (30.0 - test_start.elapsed().as_secs_f64()).clamp(2.4, 3.6);
+            let remain_s = 2.2_f64;
             let chimes: &[(usize, f64)] = &[(9600, 440.0), (43200, 659.25), (76800, 880.0)];
             while !cancelled(self) && verify_start.elapsed().as_secs_f64() < remain_s {
                 let pad = unsafe { master_c.client.GetCurrentPadding().unwrap_or(0) };
@@ -6927,7 +7043,7 @@ impl AudioRouter {
                 } else { write_dev };
                 if frames > 0 {
                     if master_buf.len() < frames * 2 { master_buf.resize(frames * 4, 0.0); }
-                    for sd in &mut secs {
+                    for sd in &mut verify_secs {
                         if sd.buf.len() < frames * 2 { sd.buf.resize(frames * 4, 0.0); }
                     }
                     for i in 0..frames {
@@ -6937,13 +7053,13 @@ impl AudioRouter {
                             if g >= st_i && g < st_i + 12000 {
                                 let u = (g - st_i) as f64 / 12000.0;
                                 let env = (u * PI).sin() * (-u * 1.4).exp();
-                                sig = ((2.0 * PI * f * (g - st_i) as f64 / 48000.0).sin() * env * 0.42) as f32;
+                                sig = ((2.0 * PI * f * (g - st_i) as f64 / 48000.0).sin() * env * 0.45) as f32;
                             }
                         }
                         let m_d = master_dl.process(sig, master_delay_s);
                         master_buf[i * 2] = m_d;
                         master_buf[i * 2 + 1] = m_d;
-                        for (si, sd) in secs.iter_mut().enumerate() {
+                        for (si, sd) in verify_secs.iter_mut().enumerate() {
                             let ds = (floor_ms - sec_paths[si]).clamp(0.0, 450.0) * 48.0;
                             let d_l = sd.delay_l.process(sig, ds);
                             let d_r = sd.delay_r.process(sig, ds);
@@ -6951,32 +7067,13 @@ impl AudioRouter {
                             sd.buf[i * 2 + 1] = d_r;
                         }
                     }
-                    unsafe {
-                        if master_resamp.needs_resample() {
-                            master_resamp.push_48k(&master_buf, frames);
-                            let sl = master_resamp.take_dev_slice(write_dev);
-                            let cnt = sl.len() / 2;
-                            if cnt > 0 {
-                                if let Ok(p) = master_c.render.GetBuffer(cnt as u32) {
-                                    if !p.is_null() {
-                                        ptr::copy_nonoverlapping(sl.as_ptr(), p as *mut f32, cnt * 2);
-                                        let _ = master_c.render.ReleaseBuffer(cnt as u32, 0);
-                                    }
-                                }
-                            }
-                        } else if let Ok(p) = master_c.render.GetBuffer(frames as u32) {
-                            if !p.is_null() {
-                                ptr::copy_nonoverlapping(master_buf.as_ptr(), p as *mut f32, frames * 2);
-                                let _ = master_c.render.ReleaseBuffer(frames as u32, 0);
-                            }
-                        }
-                    }
-                    for sd in &mut secs { sd.output.push_and_drain(&sd.buf, frames); }
+                    Self::write_30s_master_frames(&master_c, &mut master_resamp, &master_buf, frames, write_dev);
+                    for sd in &mut verify_secs { sd.output.push_and_drain(&sd.buf, frames); }
                     verify_pos += frames;
                 }
                 if last_ui_push.elapsed() >= Duration::from_millis(80) {
                     last_ui_push = Instant::now();
-                    st.elapsed_sec = test_start.elapsed().as_secs_f64().min(30.0);
+                    st.elapsed_sec = test_start.elapsed().as_secs_f64().min(st.total_sec.max(45.0));
                     self.set_test30_status(st.clone());
                 }
                 if let Some(ref ev) = master_c.event { ev.wait(8); } else { thread::sleep(Duration::from_millis(2)); }
@@ -6987,15 +7084,19 @@ impl AudioRouter {
             let _ = master_c.client.Stop();
             if let Some(ref mut m) = mic_opt { let _ = m.client.Stop(); }
         }
-        for sd in &mut secs {
+        for sd in &mut verify_secs {
             sd.output.close();
         }
 
         let was_cancelled = cancelled(self);
+        let done_elapsed = (test_start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         st.running = false;
         st.cancelled = was_cancelled;
         st.completed = !was_cancelled;
-        st.elapsed_sec = if was_cancelled { test_start.elapsed().as_secs_f64().min(30.0) } else { 30.0 };
+        st.elapsed_sec = done_elapsed;
+        if !was_cancelled {
+            st.total_sec = done_elapsed.max(1.0);
+        }
         st.phase = if was_cancelled { "idle".to_string() } else { "done".to_string() };
         st.phase_label = if was_cancelled { "Stopped".to_string() } else { "Locked in sync".to_string() };
         st.active_channel.clear();
@@ -7006,10 +7107,10 @@ impl AudioRouter {
     }
 }
 
-fn analyze_tone_48k(samples: &[f32], target_hz: f64) -> (f64, f64, u32) {
+fn analyze_tone_48k_full(samples: &[f32], target_hz: f64) -> (f64, f64, u32, f64) {
     let n_use = samples.len().min(8192);
     if n_use < 2048 {
-        return (0.0, 0.0, 0);
+        return (0.0, 0.0, 0, 0.0);
     }
     let start = samples.len().saturating_sub(n_use);
     let seg = &samples[start..];
@@ -7068,7 +7169,114 @@ fn analyze_tone_48k(samples: &[f32], target_hz: f64) -> (f64, f64, u32) {
     diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med_d = if diffs.is_empty() { 1e-5 } else { diffs[diffs.len() / 2].max(1e-4) };
     let spikes = seg.windows(2).filter(|w| (w[1] - w[0]).abs() > (med_d * 10.0).max(0.08)).count() as u32;
-    (peak_hz, snr_db, spikes)
+    let tone_amp = tgt_m / (fft_n as f64 * 0.25).max(1.0);
+    (peak_hz, snr_db, spikes, tone_amp)
+}
+
+/// Applies built-in laptop makeup boost across `device_gains_db` and its active channel gain field.
+pub fn apply_laptop_makeup_to_settings(
+    s: &mut AppSettings,
+    lap_dev_id: &str,
+    lap_role: SpeakerRole,
+    gain_db: f64,
+    split_front: bool,
+) {
+    let g = gain_db.clamp(-24.0, 18.0);
+    if !lap_dev_id.is_empty() {
+        if let Some((_, val)) = s
+            .device_gains_db
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(lap_dev_id))
+        {
+            *val = g;
+        } else {
+            s.device_gains_db.insert(lap_dev_id.to_string(), g);
+        }
+    }
+    match lap_role {
+        SpeakerRole::Center => s.center_gain_db = g,
+        SpeakerRole::FrontRight if split_front => s.front_right_gain_db = g,
+        SpeakerRole::RearLeft | SpeakerRole::SideLeft => s.rear_gain_db = g,
+        SpeakerRole::RearRight | SpeakerRole::SideRight => s.rear_right_gain_db = g,
+        _ => s.external_gain_db = g,
+    }
+}
+
+fn compute_laptop_makeup_gain_db(
+    s: &AppSettings,
+    devs: &[AudioDeviceInfo],
+    targets: &[ResolvedSpeakerTarget],
+    dev_amps: &BTreeMap<String, Vec<f64>>,
+    split_front: bool,
+) -> Option<(String, SpeakerRole, f64)> {
+    let lap_t = targets.iter().find(|t| {
+        !t.is_bluetooth
+            && t.role != SpeakerRole::Subwoofer
+            && find_by_id(devs, &t.device_id, Some("render")).map_or(false, |d| d.is_laptop_hint)
+    })?;
+    let avg = |id: &str| -> Option<f64> {
+        let vals = dev_amps.get(&id.to_ascii_lowercase())?;
+        if vals.is_empty() {
+            return None;
+        }
+        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+    };
+    let lap_amp = avg(&lap_t.device_id)?;
+    let ext_amp = targets
+        .iter()
+        .filter(|t| {
+            t.role != SpeakerRole::Subwoofer
+                && !t.device_id.eq_ignore_ascii_case(&lap_t.device_id)
+                && (t.is_bluetooth
+                    || find_by_id(devs, &t.device_id, Some("render"))
+                        .map_or(false, |d| !d.is_laptop_hint))
+        })
+        .filter_map(|t| avg(&t.device_id))
+        .fold(0.0_f64, f64::max);
+    if lap_amp <= 1e-5 || ext_amp <= lap_amp * 1.25 {
+        return None;
+    }
+    let gap_db = 20.0 * (ext_amp / lap_amp).log10();
+    let cur_db = match lap_t.role {
+        SpeakerRole::Center => s.center_gain_db,
+        SpeakerRole::FrontRight if split_front => s.front_right_gain_db,
+        SpeakerRole::RearLeft | SpeakerRole::SideLeft => s.rear_gain_db,
+        SpeakerRole::RearRight | SpeakerRole::SideRight => s.rear_right_gain_db,
+        _ => s.external_gain_db,
+    };
+    let next_db = (((cur_db + gap_db) * 2.0).round() * 0.5).clamp(2.5, 12.0);
+    if next_db <= cur_db + 0.4 {
+        return None;
+    }
+    Some((lap_t.device_id.clone(), lap_t.role, next_db))
+}
+
+fn format_windows_mute_warning_for_devices(devs: &[AudioDeviceInfo], ids: &[&str]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut probs = Vec::new();
+    for id in ids {
+        if id.is_empty() || seen.iter().any(|s| s.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        seen.push((*id).to_string());
+        if let Some(d) = find_by_id(devs, id, Some("render")) {
+            if d.win_muted || d.win_volume_pct < 40 {
+                if d.win_muted {
+                    probs.push(format!("{} (Muted)", d.name));
+                } else {
+                    probs.push(format!("{} ({}% low vol)", d.name, d.win_volume_pct));
+                }
+            }
+        }
+    }
+    if probs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Windows audio is muted/low on: {}. Click Unmute Windows or turn volume up in Windows Sound.",
+            probs.join(", ")
+        )
+    }
 }
 
 fn short_label_for_dev(name: &str) -> String {
@@ -7079,6 +7287,42 @@ fn short_label_for_dev(name: &str) -> String {
         }
     }
     s.chars().take(18).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdaptiveTestPlan {
+    pub seg_dur_s: f64,
+    pub max_rounds_per_bt: usize,
+    pub wired_only_verify_s: f64,
+    pub estimated_total_sec: f64,
+}
+
+pub fn compute_adaptive_test_plan(
+    step_count: usize,
+    bt_sec_count: usize,
+    _wired_sec_count: usize,
+) -> AdaptiveTestPlan {
+    let n_steps = step_count.clamp(1, 14);
+    let seg_dur_s = if bt_sec_count > 0 { 1.35 } else { 1.25 };
+    let p1_s = (n_steps as f64) * seg_dur_s;
+    let max_rounds_per_bt = match bt_sec_count {
+        0 => 0,
+        1 => 6,
+        _ => 7,
+    };
+    let wired_only_verify_s = 1.8;
+    let p2_budget_s = if bt_sec_count == 0 {
+        wired_only_verify_s
+    } else {
+        (bt_sec_count as f64) * (max_rounds_per_bt as f64) * 1.08 + 0.5
+    };
+    let estimated_total_sec = (p1_s + p2_budget_s + 2.4).clamp(6.0, 45.0);
+    AdaptiveTestPlan {
+        seg_dur_s,
+        max_rounds_per_bt,
+        wired_only_verify_s,
+        estimated_total_sec: (estimated_total_sec * 10.0).round() / 10.0,
+    }
 }
 
 impl Drop for AudioRouter {
@@ -7532,7 +7776,6 @@ struct EngineDspRuntime {
     ring_fill: usize,
     drift_frac: f64,
     drift_ppm: f64,
-    lap_synced_out: SyncedEndpointOutput,
     bt_rear_out: SyncedEndpointOutput,
     bt_rear_right_out: SyncedEndpointOutput,
     bt_woofer_out: SyncedEndpointOutput,
@@ -7580,7 +7823,6 @@ impl EngineDspRuntime {
             ring_fill: 0,
             drift_frac: 0.0,
             drift_ppm: 0.0,
-            lap_synced_out: SyncedEndpointOutput::new(),
             bt_rear_out: SyncedEndpointOutput::new(),
             bt_rear_right_out: SyncedEndpointOutput::new(),
             bt_woofer_out: SyncedEndpointOutput::new(),
@@ -7750,17 +7992,27 @@ impl EngineDspRuntime {
         self.test_env_clock += dt;
 
         if ch == "sync" {
-            // Crisp phase-locked double/single transient clap for ultra-easy ear alignment
-            let m = self.test_env_clock % 0.85;
-            let env_a = if m < 0.018 { (-m * 220.0).exp() as f32 } else { 0.0 };
-            let m2 = m - 0.12;
-            let env_b = if m2 >= 0.0 && m2 < 0.018 { (-m2 * 220.0).exp() as f32 * 0.72 } else { 0.0 };
+            // Crisp dual-hit studio block clap (~48ms sustain) for accurate ear sync & clear BT meter detection
+            let m = self.test_env_clock % 0.78;
+            let env_a = if m < 0.048 {
+                let atk = (m / 0.004).min(1.0);
+                (atk * (-m * 55.0).exp()) as f32
+            } else {
+                0.0
+            };
+            let m2 = m - 0.14;
+            let env_b = if m2 >= 0.0 && m2 < 0.042 {
+                let atk = (m2 / 0.004).min(1.0);
+                (atk * (-m2 * 62.0).exp()) as f32 * 0.75
+            } else {
+                0.0
+            };
             let env = env_a + env_b;
-            self.test_phase = (self.test_phase + 2.0 * PI * 1580.0 * dt) % (2.0 * PI);
-            self.test_sub_phase = (self.test_sub_phase + 2.0 * PI * 135.0 * dt) % (2.0 * PI);
-            let sig = ((self.test_phase.sin() * 0.70 + (self.test_phase * 2.0).sin() * 0.30) as f32) * env * vol * 1.25;
+            self.test_phase = (self.test_phase + 2.0 * PI * 980.0 * dt) % (2.0 * PI);
+            self.test_sub_phase = (self.test_sub_phase + 2.0 * PI * 145.0 * dt) % (2.0 * PI);
+            let sig = ((self.test_phase.sin() * 0.65 + (self.test_phase * 2.0).sin() * 0.25 + (self.test_sub_phase).sin() * 0.20) as f32) * env * vol * 1.30;
             *fl = sig; *fr = sig; *fc = sig; *sl = sig; *sr = sig;
-            let lfe_env = if m < 0.12 { (-m * 24.0).exp() as f32 } else { 0.0 };
+            let lfe_env = if m < 0.14 { (-m * 22.0).exp() as f32 } else { 0.0 };
             *lfe = (self.test_sub_phase.sin() as f32) * lfe_env * vol * 1.30;
             return;
         }
@@ -7964,8 +8216,14 @@ fn drain_mic_mono_48k(
     }
 }
 
-/// Finds the leading direct-path acoustic wavefront matching `chirp` in `mic_sig` within `[search_start..search_end]`.
-fn detect_chirp_arrival(mic_sig: &[f32], chirp: &[f32], search_start: usize, search_end: usize) -> Option<f64> {
+fn detect_chirp_arrival_with_min_corr(
+    mic_sig: &[f32],
+    chirp: &[f32],
+    search_start: usize,
+    search_end: usize,
+    min_corr: f64,
+    min_snr: f64,
+) -> Option<(f64, f64)> {
     if mic_sig.len() < chirp.len() + 32 || search_end <= search_start {
         return None;
     }
@@ -8013,7 +8271,7 @@ fn detect_chirp_arrival(mic_sig: &[f32], chirp: &[f32], search_start: usize, sea
 
     let rms = (sum_sq / (len.max(1) as f64)).sqrt();
     // Require clear SNR above noise/background correlation floor
-    if max_c < (rms * 3.0) || max_c < 0.008 {
+    if max_c < (rms * min_snr) || max_c < min_corr {
         return None;
     }
 
@@ -8029,7 +8287,13 @@ fn detect_chirp_arrival(mic_sig: &[f32], chirp: &[f32], search_start: usize, sea
             peak_k = first_hit + k;
         }
     }
-    Some((search_start + peak_k) as f64)
+    Some(((search_start + peak_k) as f64, max_c / rms.max(1e-9)))
+}
+
+/// Finds the leading direct-path acoustic wavefront matching `chirp` in `mic_sig` within `[search_start..search_end]`.
+fn detect_chirp_arrival(mic_sig: &[f32], chirp: &[f32], search_start: usize, search_end: usize) -> Option<f64> {
+    detect_chirp_arrival_with_min_corr(mic_sig, chirp, search_start, search_end, 0.008, 3.0)
+        .map(|(pk, _)| pk)
 }
 
 fn probe_speaker_arrival(
@@ -8170,6 +8434,72 @@ struct ResolvedEndpoints {
     woofer_name: String,
     cap_id: String,
     cap_name: String,
+    virtual_bridge_installed: bool,
+    virtual_bridge_driver: String,
+    virtual_bridge_active: bool,
+    virtual_bridge_warning: String,
+}
+
+/// Detects an installed, signed virtual audio cable driver (e.g. VB-Audio Virtual Cable,
+/// Hi-Fi Cable, or Voicemeeter) for optional Windows Master Output Bridge mode.
+pub fn detect_virtual_bridge_cable(devs: &[AudioDeviceInfo]) -> Option<VirtualBridgeCableInfo> {
+    let rank_driver = |lower: &str| -> u8 {
+        if lower.contains("vb-audio") || lower.contains("cable input") {
+            0
+        } else if lower.contains("hi-fi cable") {
+            1
+        } else if lower.contains("voicemeeter") {
+            2
+        } else {
+            3
+        }
+    };
+    let render_dev = devs
+        .iter()
+        .filter(|d| {
+            d.flow == "render"
+                && d.is_active()
+                && is_virtual_audio_bridge_candidate(&d.name.to_lowercase())
+        })
+        .min_by_key(|d| (rank_driver(&d.name.to_lowercase()), d.name.to_lowercase()))?;
+
+    let r_low = render_dev.name.to_lowercase();
+    let r_rank = rank_driver(&r_low);
+    let capture_dev = devs
+        .iter()
+        .filter(|d| {
+            d.flow == "capture"
+                && d.is_active()
+                && is_virtual_audio_bridge_candidate(&d.name.to_lowercase())
+        })
+        .min_by_key(|d| {
+            let cl = d.name.to_lowercase();
+            let same_family = (r_rank == 0 && (cl.contains("cable output") || cl.contains("vb-audio")))
+                || (r_rank == 1 && cl.contains("hi-fi cable"))
+                || (r_rank == 2 && cl.contains("voicemeeter"))
+                || (!render_dev.container_id.is_empty()
+                    && d.container_id.eq_ignore_ascii_case(&render_dev.container_id));
+            (!same_family as u8, rank_driver(&cl), cl)
+        });
+
+    let driver_label = if r_low.contains("hi-fi cable") {
+        "VB-Audio Hi-Fi Cable".to_string()
+    } else if r_low.contains("vb-audio") || r_low.contains("cable input") {
+        "VB-Audio Virtual Cable".to_string()
+    } else if r_low.contains("voicemeeter") {
+        "Voicemeeter Virtual".to_string()
+    } else {
+        render_dev.name.clone()
+    };
+
+    Some(VirtualBridgeCableInfo {
+        render_id: render_dev.id.clone(),
+        render_name: render_dev.name.clone(),
+        render_channels: render_dev.channels,
+        capture_id: capture_dev.map(|c| c.id.clone()).unwrap_or_default(),
+        capture_name: capture_dev.map(|c| c.name.clone()).unwrap_or_default(),
+        driver_label,
+    })
 }
 
 fn build_media_state(mh: &MediaHolder) -> MediaState {
@@ -8242,9 +8572,7 @@ fn is_clean_render_speaker(d: &AudioDeviceInfo) -> bool {
     d.is_active()
         && !(n.contains("hands-free")
             || n.contains("headset (")
-            || n.contains("steam streaming")
-            || n.contains("oculus")
-            || n.contains("virtual"))
+            || is_virtual_audio_name(&n))
 }
 
 fn find_by_id(devs: &[AudioDeviceInfo], id: &str, flow: Option<&str>) -> Option<AudioDeviceInfo> {
@@ -11299,6 +11627,114 @@ mod tests {
             ResolvedSpeakerTarget { device_id: "bt-x1".into(), device_name: "X1".into(), role: SpeakerRole::Center, output_bus: OutputBus::Both, is_bluetooth: true },
         ];
         assert_eq!(bt_first_live_default_target(&s, &bt_ctr), None);
+
+        // Live loopback isolation warning fires loudly when X1 (cap_id) is isolated FrontRight without Virtual Master Bridge
+        let split_lr = vec![
+            ResolvedSpeakerTarget { device_id: "lap-1".into(), device_name: "Realtek".into(), role: SpeakerRole::FrontLeft, output_bus: OutputBus::Both, is_bluetooth: false },
+            ResolvedSpeakerTarget { device_id: "bt-x1".into(), device_name: "X1".into(), role: SpeakerRole::FrontRight, output_bus: OutputBus::Both, is_bluetooth: true },
+        ];
+        let note_no_vb = build_live_loopback_isolation_note(
+            true, false, false, "bt-x1", "Headphones (X1)", true, &split_lr, "lap-1", true, "Headphones (X1)",
+        );
+        assert!(note_no_vb.contains("Browser Audio Note"), "Unexpected note: {note_no_vb}");
+        let note_with_vb = build_live_loopback_isolation_note(
+            true, true, true, "bt-x1", "Headphones (X1)", true, &split_lr, "lap-1", true, "Headphones (X1)",
+        );
+        assert!(note_with_vb.is_empty(), "Virtual Master Bridge should silence bleed warning: {note_with_vb}");
+
+        // Muted capture endpoint (X1 at 0% mute) must trigger deduplicated Windows mute warning
+        let devs_mute = vec![
+            AudioDeviceInfo {
+                id: "bt-x1".into(),
+                name: "Headphones (X1)".into(),
+                flow: "render".into(),
+                win_muted: true,
+                win_volume_pct: 0,
+                state_bits: 1,
+                ..Default::default()
+            },
+            AudioDeviceInfo {
+                id: "lap-1".into(),
+                name: "Speakers (Realtek(R) Audio)".into(),
+                flow: "render".into(),
+                win_muted: false,
+                win_volume_pct: 88,
+                state_bits: 1,
+                ..Default::default()
+            },
+        ];
+        let mw = format_windows_mute_warning_for_devices(&devs_mute, &["bt-x1", "lap-1", "bt-x1"]);
+        assert!(mw.contains("Headphones (X1) (Muted)"), "Missing muted cap warning: {mw}");
+        assert_eq!(mw.matches("Headphones (X1)").count(), 1, "Duplicate device in mute warn: {mw}");
+
+        // Quiet laptop speaker acoustic makeup calculation
+        let mut amps = BTreeMap::new();
+        amps.insert("lap-1".to_string(), vec![0.04_f64]);
+        amps.insert("bt-x1".to_string(), vec![0.12_f64]); // ~9.5 dB louder
+        let makeup = compute_laptop_makeup_gain_db(
+            &s,
+            &[devs_mute[0].clone(), AudioDeviceInfo { is_laptop_hint: true, ..devs_mute[1].clone() }],
+            &split_lr,
+            &amps,
+            true,
+        );
+        assert!(makeup.is_some());
+        let (_, _, db) = makeup.unwrap();
+        assert!((8.0..=11.0).contains(&db), "Expected +9.5dB makeup, got {db}");
+
+        // Solo test target must isolate strictly to the tested earbuds so saved BT (X1) never blocks it,
+        // and newly connected default BT captures live system audio even before saving.
+        let p20i = AudioDeviceInfo {
+            id: "bt-p20i".into(),
+            name: "Headphones (soundcore P20i)".into(),
+            flow: "render".into(),
+            is_bluetooth: true,
+            is_default: true,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let x1_saved = AudioDeviceInfo {
+            id: "bt-x1".into(),
+            name: "Headphones (X1)".into(),
+            flow: "render".into(),
+            is_bluetooth: true,
+            is_default: false,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let realtek = AudioDeviceInfo {
+            id: "lap-1".into(),
+            name: "Speakers (Realtek(R) Audio)".into(),
+            flow: "render".into(),
+            is_laptop_hint: true,
+            state_bits: 1,
+            ..Default::default()
+        };
+        let mut s_solo = AppSettings::default();
+        s_solo.configured_speakers = vec![
+            ConfiguredSpeakerPick {
+                device_id: "lap-1".into(),
+                device_name: "Speakers (Realtek(R) Audio)".into(),
+                is_bluetooth: false,
+                bt_mac: String::new(),
+                role: SpeakerRole::FrontLR,
+                output_bus: OutputBus::Both,
+            },
+            ConfiguredSpeakerPick {
+                device_id: "bt-x1".into(),
+                device_name: "Headphones (X1)".into(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::Subwoofer,
+                output_bus: OutputBus::Both,
+            },
+        ];
+        let devs_mix = vec![realtek, x1_saved, p20i];
+        let (ep_live, _) = resolve_targets_from_settings(&s_solo, &devs_mix, "");
+        assert_eq!(ep_live.cap_id, "bt-p20i", "Must capture newly-default BT system audio");
+        let (_ep_solo, solo_targets) = resolve_targets_from_settings(&s_solo, &devs_mix, "bt-p20i");
+        assert_eq!(solo_targets.len(), 1, "Solo test must NOT open other BT speakers");
+        assert_eq!(solo_targets[0].device_id, "bt-p20i");
     }
 
     #[test]
@@ -11640,5 +12076,329 @@ mod tests {
         println!("LIVE_BT_ONLY_PEAKS={p_bt:?}");
         println!("LIVE_BOTH_SYNCED_PEAKS={p_both:?}");
         println!("LIVE_BOTH_UNSYNCED_PEAKS={p_unsync:?}");
+    }
+
+    #[test]
+    fn test_virtual_bridge_detection_prefers_vbcable_and_skips_steam_oculus() {
+        let steam = AudioDeviceInfo {
+            id: "steam-in".to_string(),
+            name: "Steam Streaming Speakers".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+        let oculus = AudioDeviceInfo {
+            id: "oculus-in".to_string(),
+            name: "Oculus Virtual Audio Device".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+        let vm = AudioDeviceInfo {
+            id: "vm-in".to_string(),
+            name: "Voicemeeter Input (VB-Audio Voicemeeter VAIO)".to_string(),
+            flow: "render".to_string(),
+            channels: 8,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+        let cable_in = AudioDeviceInfo {
+            id: "cable-in".to_string(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+            flow: "render".to_string(),
+            channels: 6,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+        let cable_out = AudioDeviceInfo {
+            id: "cable-out".to_string(),
+            name: "CABLE Output (VB-Audio Virtual Cable)".to_string(),
+            flow: "capture".to_string(),
+            channels: 6,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+        assert!(detect_virtual_bridge_cable(&[steam.clone(), oculus.clone()]).is_none());
+        let found = detect_virtual_bridge_cable(&[steam, oculus, vm, cable_in, cable_out])
+            .expect("should detect VB-Audio Virtual Cable");
+        assert_eq!(found.render_id, "cable-in");
+        assert_eq!(found.capture_id, "cable-out");
+        assert_eq!(found.driver_label, "VB-Audio Virtual Cable");
+        assert_eq!(found.render_channels, 6);
+    }
+
+    #[test]
+    fn test_virtual_master_routing_off_on_and_missing_fallback() {
+        let lap = AudioDeviceInfo {
+            id: "{0.0.0.00000000}.{lap}".to_string(),
+            name: "Speakers (Realtek(R) Audio)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            is_laptop_hint: true,
+            is_default: true,
+            ..Default::default()
+        };
+        let bt1 = AudioDeviceInfo {
+            id: "{0.0.0.00000000}.{bt1}".to_string(),
+            name: "Headphones (X1)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            is_bluetooth: true,
+            bt_profile: "A2DP Stereo".to_string(),
+            ..Default::default()
+        };
+        let bt2 = AudioDeviceInfo {
+            id: "{0.0.0.00000000}.{bt2}".to_string(),
+            name: "Headphones (BT SPEAKER)".to_string(),
+            flow: "render".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            is_bluetooth: true,
+            bt_profile: "A2DP Stereo".to_string(),
+            ..Default::default()
+        };
+        let cable_in = AudioDeviceInfo {
+            id: "{0.0.0.00000000}.{vbc}".to_string(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+            flow: "render".to_string(),
+            channels: 6,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            ..Default::default()
+        };
+
+        let mut s = AppSettings::default();
+        s.device_configured = true;
+        s.layout_profile = LayoutProfile::CombineAllMono;
+        s.configured_speakers = vec![
+            ConfiguredSpeakerPick {
+                device_id: bt1.id.clone(),
+                device_name: bt1.name.clone(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::MonoAll,
+                output_bus: OutputBus::Both,
+            },
+            ConfiguredSpeakerPick {
+                device_id: bt2.id.clone(),
+                device_name: bt2.name.clone(),
+                is_bluetooth: true,
+                bt_mac: String::new(),
+                role: SpeakerRole::MonoAll,
+                output_bus: OutputBus::Both,
+            },
+        ];
+
+        // Case 1: OFF -> normal zero-driver loopback ignores CABLE Input even if installed
+        let devs_with_cable = vec![lap.clone(), bt1.clone(), bt2.clone(), cable_in.clone()];
+        let (ep_off, tg_off) = resolve_targets_from_settings(&s, &devs_with_cable, "");
+        assert!(ep_off.virtual_bridge_installed);
+        assert!(!ep_off.virtual_bridge_active);
+        assert_ne!(ep_off.cap_id, cable_in.id);
+        assert!(!tg_off.iter().any(|t| t.device_id == cable_in.id));
+
+        // Case 2: ON -> routes capture from CABLE Input while keeping Laptop + BT1 + BT2 active
+        s.virtual_master_output = true;
+        let (ep_on, tg_on) = resolve_targets_from_settings(&s, &devs_with_cable, "");
+        assert!(ep_on.virtual_bridge_active);
+        assert_eq!(ep_on.cap_id, cable_in.id);
+        assert!(ep_on.virtual_bridge_warning.is_empty());
+        assert_eq!(tg_on.len(), 3, "Laptop + BT1 + BT2 must all stay active render targets");
+        assert!(!tg_on.iter().any(|t| t.device_id == cable_in.id));
+
+        // Case 3: ON without virtual cable installed -> clean fallback to physical speakers + warning
+        let devs_no_cable = vec![lap.clone(), bt1, bt2];
+        let (ep_miss, tg_miss) = resolve_targets_from_settings(&s, &devs_no_cable, "");
+        assert!(!ep_miss.virtual_bridge_installed);
+        assert!(!ep_miss.virtual_bridge_active);
+        assert!(!ep_miss.virtual_bridge_warning.is_empty());
+        assert_eq!(tg_miss.len(), 3);
+    }
+
+    #[test]
+    fn discrete_test_channel_isolates_single_bt_and_supports_mono_all() {
+        let mk = |id: &str, name: &str, is_bt: bool, role: SpeakerRole, bus: OutputBus| ResolvedSpeakerTarget {
+            device_id: id.to_string(),
+            device_name: name.to_string(),
+            is_bluetooth: is_bt,
+            role,
+            output_bus: bus,
+        };
+        let all = vec![
+            mk("bt1", "realme Buds T110", true, SpeakerRole::FrontLR, OutputBus::Both),
+            mk("lap", "Speakers (Realtek(R) Audio)", false, SpeakerRole::Center, OutputBus::Both),
+            mk("bt3", "X1", true, SpeakerRole::RearLeft, OutputBus::Both),
+            mk("bt2", "soundcore P20i", true, SpeakerRole::RearRight, OutputBus::Both),
+        ];
+
+        let fl = filter_targets_for_discrete_test_channel(&all, true, "fl");
+        assert_eq!(fl.len(), 1);
+        assert_eq!(fl[0].device_id, "bt1");
+
+        let fc = filter_targets_for_discrete_test_channel(&all, true, "fc");
+        assert_eq!(fc.len(), 1);
+        assert_eq!(fc[0].device_id, "lap");
+
+        let sl = filter_targets_for_discrete_test_channel(&all, true, "sl");
+        assert_eq!(sl.len(), 1);
+        assert_eq!(sl[0].device_id, "bt3");
+
+        let sync_all = filter_targets_for_discrete_test_channel(&all, true, "sync");
+        assert_eq!(sync_all.len(), 4);
+
+        let idle_none = filter_targets_for_discrete_test_channel(&all, false, "none");
+        assert_eq!(idle_none.len(), 4);
+
+        let mono_all = vec![mk("bt1", "realme Buds T110", true, SpeakerRole::MonoAll, OutputBus::Both)];
+        let mono_fl = filter_targets_for_discrete_test_channel(&mono_all, true, "fl");
+        assert_eq!(mono_fl.len(), 1);
+    }
+
+    #[test]
+    fn phase2_latency_extraction_rejects_early_bleed_and_noisy_outliers() {
+        let mk = |f0: f64, f1: f64, amp: f64| -> Vec<f32> {
+            let n = (TARGET_SAMPLE_RATE as usize) * 45 / 1000;
+            let mut v = Vec::with_capacity(n);
+            let mut ph = 0.0_f64;
+            for i in 0..n {
+                let u = i as f64 / n as f64;
+                ph += 2.0 * PI * (f0 + (f1 - f0) * u) / (TARGET_SAMPLE_RATE as f64);
+                v.push((ph.sin() * 0.5 * (1.0 - (2.0 * PI * u).cos()) * amp) as f32);
+            }
+            v
+        };
+        let bt_chirp = mk(700.0, 2100.0, 0.85);
+        let lap_chirp = mk(2600.0, 5200.0, 0.85);
+        let fire_ts: [usize; 5] = [24000, 81600, 139200, 196800, 254400];
+        let mut mic = vec![0.0_f32; 320000];
+
+        let lap_off = 960usize; // 20 ms wired delay
+        let bt_off_true = 15840usize; // 330 ms later => diff = 310 ms
+        for (ri, &ft) in fire_ts.iter().enumerate() {
+            let l_idx = ft + lap_off;
+            for j in 0..lap_chirp.len() {
+                mic[l_idx + j] += lap_chirp[j] * 0.5;
+            }
+            // Inject an early 25 ms acoustic bleed right after lap on ALL rounds (must be ignored!)
+            let bleed_idx = l_idx + 1200;
+            for j in 0..bt_chirp.len() {
+                mic[bleed_idx + j] += bt_chirp[j] * 0.45;
+            }
+            // True BT chirp on rounds 0, 1, 3, 4; corrupt outlier on round 2
+            let bt_delay = if ri == 2 { 5500usize } else { bt_off_true };
+            let b_idx = l_idx + bt_delay;
+            for j in 0..bt_chirp.len() {
+                mic[b_idx + j] += bt_chirp[j] * 0.35;
+            }
+        }
+
+        // wired_q=14 + wired_stream=4 - bt_q=68 - bt_stream=10 = -60 => true extra = 330 - 60 = 270.0 ms
+        let (rounds, diffs, verified) = AudioRouter::extract_verified_bt_latency_rounds(
+            &mic,
+            &lap_chirp,
+            &bt_chirp,
+            &fire_ts,
+            "X1",
+            14.0,
+            4.0,
+            68.0,
+            10.0,
+        );
+        assert_eq!(rounds.len(), 5);
+        assert_eq!(diffs.len(), 4);
+        let (mean_ex, spread, cnt) = verified.expect("should reject bleed & outlier and verify clean BT cluster");
+        assert_eq!(cnt, 4);
+        assert!(spread <= 2.0, "expected <2ms spread, got {spread}");
+        assert!((mean_ex - 270.0).abs() <= 2.0, "expected ~270ms, got {mean_ex}");
+
+        // Quiet noisy mic with only early <55ms bleeds -> must refuse to emit bogus offset
+        let mut bad_mic = vec![0.0_f32; 320000];
+        for &ft in &fire_ts {
+            let l_idx = ft + lap_off;
+            for j in 0..lap_chirp.len() {
+                bad_mic[l_idx + j] += lap_chirp[j] * 0.4;
+            }
+            let early_bt = l_idx + 3800; // 79ms diff -> extra = 79 - 60 = 19ms (<55ms)
+            for j in 0..bt_chirp.len() {
+                bad_mic[early_bt + j] += bt_chirp[j] * 0.3;
+            }
+        }
+        let (_, _, bad_ver) = AudioRouter::extract_verified_bt_latency_rounds(
+            &bad_mic,
+            &lap_chirp,
+            &bt_chirp,
+            &fire_ts,
+            "X1",
+            14.0,
+            4.0,
+            68.0,
+            10.0,
+        );
+        assert!(bad_ver.is_none(), "must reject <55ms BT calibration artifact");
+    }
+
+    #[test]
+    fn bt_first_live_default_target_picks_slowest_calibrated_bt_including_bt_only_pairs() {
+        let mut s = AppSettings::default();
+        s.calibrated_device_offsets_ms.insert("bt-earbuds".to_string(), 195.0);
+        s.calibrated_device_offsets_ms.insert("bt-x1".to_string(), 305.9);
+
+        // Even when faster earbuds appear BEFORE slow X1, slowest BT (X1) must win (with Laptop)
+        let with_lap = vec![
+            ResolvedSpeakerTarget {
+                device_id: "lap-1".into(),
+                device_name: "Realtek".into(),
+                role: SpeakerRole::MonoAll,
+                output_bus: OutputBus::Both,
+                is_bluetooth: false,
+            },
+            ResolvedSpeakerTarget {
+                device_id: "bt-earbuds".into(),
+                device_name: "realme Buds T110".into(),
+                role: SpeakerRole::MonoAll,
+                output_bus: OutputBus::Both,
+                is_bluetooth: true,
+            },
+            ResolvedSpeakerTarget {
+                device_id: "bt-x1".into(),
+                device_name: "Headphones (X1)".into(),
+                role: SpeakerRole::MonoAll,
+                output_bus: OutputBus::Both,
+                is_bluetooth: true,
+            },
+        ];
+        assert_eq!(bt_first_live_default_target(&s, &with_lap).as_deref(), Some("bt-x1"));
+
+        // Also when ONLY 2 Bluetooth speakers exist (no laptop/wired speaker), X1 (slowest) must still be picked!
+        let bt_only_pair = vec![with_lap[1].clone(), with_lap[2].clone()];
+        assert_eq!(bt_first_live_default_target(&s, &bt_only_pair).as_deref(), Some("bt-x1"));
+    }
+
+    #[test]
+    fn adaptive_test_plan_scales_with_channel_count_and_multi_bt() {
+        let wired_2ch = compute_adaptive_test_plan(2, 0, 1);
+        assert_eq!(wired_2ch.max_rounds_per_bt, 0);
+        assert!(wired_2ch.estimated_total_sec < 10.0);
+
+        let one_bt_2ch = compute_adaptive_test_plan(2, 1, 0);
+        assert_eq!(one_bt_2ch.max_rounds_per_bt, 6);
+        assert!(one_bt_2ch.estimated_total_sec <= 16.0);
+
+        let surround_3bt = compute_adaptive_test_plan(7, 3, 1);
+        assert_eq!(surround_3bt.max_rounds_per_bt, 7);
+        assert!(surround_3bt.estimated_total_sec > 30.0);
+        assert!(surround_3bt.estimated_total_sec <= 45.0);
     }
 }
