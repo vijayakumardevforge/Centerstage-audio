@@ -35,13 +35,21 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 
 ## User Interface
 
-### Studio Mixer Console
+### First-Launch Onboarding Instructions
 
-![CenterStage Audio Mixer Console](docs/screenshots/mixer.png)
+![CenterStage Audio Instructions Screen](docs/screenshots/instructions.png)
 
 ### Speaker Setup Profile Picker
 
 ![CenterStage Audio Speaker Setup Profile Picker](docs/screenshots/profile-picker.png)
+
+### Studio Mixer Console
+
+![CenterStage Audio Mixer Console](docs/screenshots/mixer.png)
+
+### Channels Hardware and Surround Levels
+
+![CenterStage Audio Channels Console](docs/screenshots/channels.png)
 
 ### Cinema 5.1 Player and Channel Routing
 
@@ -49,7 +57,7 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 
 ### Adaptive Calibration and Test Suite
 
-![CenterStage Audio Test and Sync](docs/screenshots/test-sync.png)
+![CenterStage Audio Adaptive Test and Sync](docs/screenshots/test-sync.png)
 
 ---
 
@@ -218,8 +226,10 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 │   └── favicon.ico             # Companion multi-size icon
 ├── docs/
 │   └── screenshots/            # UI screenshots displayed in README
-│       ├── mixer.png
+│       ├── instructions.png
 │       ├── profile-picker.png
+│       ├── mixer.png
+│       ├── channels.png
 │       ├── cinema-51.png
 │       └── test-sync.png
 ├── src/
