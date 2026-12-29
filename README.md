@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#user-interface">Screenshots</a> &bull;
   <a href="#key-features">Key Features</a> &bull;
+  <a href="#dolby-51-71-and-subwoofer-testing-stage">Surround &amp; Subwoofer Testing</a> &bull;
   <a href="#market-comparison">Market Comparison</a> &bull;
   <a href="#navigation-overview">Navigation</a> &bull;
   <a href="#building-from-source">Build from Source</a> &bull;
@@ -76,6 +77,38 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
   - Routing preset cards (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap L <-> R**), expandable 7x8 percentage routing matrix editor, and automatic stem folding for fewer connected speakers.
 - **Native Windows Integration (`src/main.rs`, `src/brand_icon.rs`)**
   - Single-instance named mutex, Win32 system tray menu (**Open CenterStage Window**, **Mute Output**, **Pause / Resume Engine**, **Exit CenterStage Audio**), embedded multi-size application icon (`assets/centerstage.ico`), `--smoke-test` CLI diagnostic mode, and atomic JSON persistence in `data/settings.json`.
+
+---
+
+## Dolby 5.1, 7.1, and Subwoofer Testing Stage
+
+CenterStage Audio includes an end-to-end surround verification stage spanning **Room Speaker Map** interactive pads, **Adaptive Channel & Auto-Sync** sweeps, and automated Rust DSP isolation tests so discrete Dolby 5.1, 7.1, and Subwoofer (LFE) setups can be verified on real hardware before movie or music playback.
+
+### 1. Interactive 5.1 & 7.1 Channel Verification (`Test & Sync`)
+
+| Test Control | Channels / Frequencies Verified | Purpose |
+| --- | --- | --- |
+| **Front Left (`FL`) & Front Right (`FR`)** | `FL` (`523.25 Hz`) / `FR` (`659.25 Hz`) isolated chimes | Confirms discrete wired/BT Left and Right separation (`OutputBus::Left` / `Right` / `Both`) with zero opposite-side bleed |
+| **Center (`FC`) Dialogue Stage** | Phase 1 multi-band check (`440 Hz` Low, `1000 Hz` Mid, `2500 Hz` Air) | Validates vocal clarity and isolated Center routing on laptop or dedicated center speakers |
+| **Surround Side / Rear (`SL`, `SR`, `BL`, `BR`)** | `SL`/`RL` (`392.0 Hz`), `SR`/`RR` (`493.88 Hz`), plus canonical 7.1 `[FL, FR, FC, LFE, SL, SR, BL, BR]` bus mapping | Verifies discrete Side and Back surround placement (including stacked multi-device outputs per role) |
+| **Subwoofer (`LFE`) Test Pad & Boom Check** | Interactive `LFE` pad (`168 -> 120 Hz` punch envelope) + Phase 1 `Subwoofer · Boom` (`70 Hz`) | Tests pure low-frequency acoustic resonance strictly on the physical woofer while confirming vocals/mids are blocked |
+| **Play Surround Sweep & Front Pan Sweep** | Clockwise 6-step room orbit (`FL -> FC -> FR -> SR -> SL -> LFE`, finishing with a `138 Hz` sub pulse) + continuous L-to-R front pan | Verifies smooth spatial imaging across the whole room and confirms no channel swaps or dropouts |
+| **Sync Clap & BT Delay Fine-Tune** | Simultaneous multi-speaker pulse (`980 Hz` + `145 Hz`) + live `0-420 ms` / `-5 +5 ms` BT offset controls | Lets you lock built-in speakers, wireless earbuds, and room Bluetooth speakers together by ear in real time |
+
+### 2. Subwoofer (LFE) Acoustic-Resonance Stage
+
+- **Strict LFE Role Guard:** With `strict_sub_only` enabled, CenterStage strips conflicting full-range music/dialogue roles from any `(device, bus)` dedicated to **Subwoofer** so a bass speaker or mini subwoofer never replays singing or background guitars.
+- **8th-Order Butterworth (`-48 dB/oct`) LFE Crossover:** Clamps effective crossover cutoff at `<= 105 Hz` in strict mode (`effective_woofer_cutoff_hz`), letting deep `45-70 Hz` physical punch hit strongly while cutting `200 Hz+` low-mids and `350 Hz-3 kHz` vocals into silence.
+
+### 3. Automated 5.1, Dolby & Subwoofer Regression Suite
+
+| Verification Test | What It Verifies | Source |
+| --- | --- | --- |
+| `test_strict_51_channel_isolation_and_lfe_front_only_fold` | Discrete 5.1 stem separation, zero bleed across L/C/R/SL/SR, and safe LFE folding when no physical subwoofer is connected | `src/audio_router.rs` |
+| `test_surround_71_and_stacked_multi_device_per_channel_resolution_and_sync` | Canonical 7.1 `FrontLeft` + `SideLeft` + `RearLeft` + `Subwoofer` mapping, stacked multiple hardware speakers on one channel, and strict `105 Hz` LFE clamping | `src/audio_router.rs` |
+| `test_end_to_end_discrete_40_51_wav_decoding_zero_bleed_and_click_free_fade` | End-to-end 4.0 and 5.1 multichannel WAV decoding through the router matrix with zero cross-channel bleed and click-free fades | `src/audio_router.rs` |
+| `test_strict_subwoofer_pure_bass_resonance_blocks_vocals_and_mids` | Confirms `45 Hz` / `65 Hz` deep boom passes (`> 0.65` RMS) while `200 Hz` (`< 0.015`), `350 Hz` (`< 0.002`), `1 kHz` (`< 0.0005`), and `3 kHz` (`< 0.0002`) stay silent | `src/dsp.rs` |
+| `test_real_dolby_mp4_channel_isolation_and_sub_punch` | Optional Dolby 5.1 reference fixture verification (`CENTERSTAGE_DOLBY_TEST_WAV`) validating `Vocal`, `SubSweep`, `FrontL`, `FrontR`, `PureCenter`, `RearL`, and `RearR` cues across both `fast_center` and `stft_center` extractors | `src/audio_router.rs` |
 
 ---
 
