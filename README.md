@@ -14,6 +14,7 @@
   <a href="#dolby-51-71-and-subwoofer-testing-stage">Surround &amp; Subwoofer Testing</a> &bull;
   <a href="#market-comparison">Market Comparison</a> &bull;
   <a href="#navigation-overview">Navigation</a> &bull;
+  <a href="#system-requirements-and-local-footprint">Footprint</a> &bull;
   <a href="#building-from-source">Build from Source</a> &bull;
   <a href="#project-structure">Project Structure</a> &bull;
   <a href="#license">License</a>
@@ -174,6 +175,27 @@ Most existing Windows audio tools solve **one narrow piece** of the problem (vir
 | `Left` / `Right` | Media loaded | Seek `-10s` / `+10s` |
 | `F` | Media loaded | Toggle fullscreen video viewport |
 | `Esc` | Fullscreen video | Exit fullscreen |
+
+---
+
+## System Requirements and Local Footprint
+
+CenterStage Audio compiles into a single self-contained native Windows binary with minimal storage and memory overhead:
+
+### End-User Runtime (Running `CenterStageAudio.exe` Only)
+
+| Component | Measured Footprint | Notes |
+| --- | --- | --- |
+| **Executable (`CenterStageAudio.exe`)** | **6.28 MB** (`6,588,416 bytes`) | Includes UI, brand icons, WASAPI audio engine, DSP pipeline, and native WAV decoder |
+| **Settings File (`data/settings.json`)** | **~4.2 KB** | Auto-created locally on first run |
+| **Total Runtime Storage (Live + WAV)** | **~6.3 MB** | Zero mandatory kernel audio driver install |
+| **Live Memory (RAM) on Launch** | **~101 MB** (`100.9 MB` working set) | `eframe`/`glow` GPU window + audio router |
+| **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **~424 MB** (static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
+
+### Developer Workspace (Compiling From Source)
+
+- **Source & Assets (`src/`, `assets/`, `docs/`):** ~**3.7 MB** combined (`1.54 MB` Rust source + `2.16 MB` icons/screenshots).
+- **Cargo Build Cache (`target/`):** ~**2.12 GB** (`2,169.84 MB`) for debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
 
 ---
 
