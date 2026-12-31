@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::models::{AppSettings, RoutingMatrix};
@@ -7,6 +8,7 @@ use crate::models::{AppSettings, RoutingMatrix};
 pub struct SettingsStore {
     file_path: PathBuf,
     settings: Mutex<AppSettings>,
+    revision: AtomicU64,
 }
 
 impl SettingsStore {
@@ -19,7 +21,12 @@ impl SettingsStore {
         Self {
             file_path,
             settings: Mutex::new(loaded),
+            revision: AtomicU64::new(1),
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
     }
 
     pub fn file_path_str(&self) -> String {
@@ -36,6 +43,7 @@ impl SettingsStore {
             let mut guard = self.settings.lock().unwrap();
             *guard = clean.clone();
         }
+        self.revision.fetch_add(1, Ordering::Relaxed);
         if persist {
             self.write_to_disk(&clean);
         }
@@ -48,6 +56,7 @@ impl SettingsStore {
             let mut guard = self.settings.lock().unwrap();
             *guard = def.clone();
         }
+        self.revision.fetch_add(1, Ordering::Relaxed);
         self.write_to_disk(&def);
         def
     }
@@ -100,6 +109,7 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
     if s.preferred_mode.is_empty() {
         s.preferred_mode = "live".to_string();
     }
+    s.volume_overlay_hotkey = crate::hotkey_overlay::canonicalize_hotkey_or_default(&s.volume_overlay_hotkey);
     s.center_focus = clamp(s.center_focus, 0.0, 1.0);
     s.master_volume = clamp(s.master_volume, 0.0, 1.25);
     s.center_gain_db = clamp(s.center_gain_db, -24.0, 18.0);
@@ -210,5 +220,7 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(r#"{"DeviceConfigured": true}"#).unwrap();
         assert!(!parsed.virtual_master_output);
         assert!(parsed.virtual_master_prev_default_id.is_empty());
+        assert!(parsed.volume_overlay_enabled);
+        assert_eq!(parsed.volume_overlay_hotkey, "Ctrl+Shift+.");
     }
 }

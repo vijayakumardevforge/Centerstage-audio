@@ -3,7 +3,8 @@ use std::f64::consts::PI;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1932,14 +1933,45 @@ struct SharedState {
     solo_test_bus: OutputBus,
 }
 
+enum AsyncRouterCmd {
+    RefreshDevices,
+    StartupRestoreAudio {
+        render_ids: Vec<String>,
+        restore_default_id: Option<String>,
+    },
+    UnmuteEndpoints {
+        ids: Vec<String>,
+        min_vol_pct: i32,
+    },
+    SetDefaultEndpoint {
+        dev_id: String,
+    },
+    SetEndpointMute {
+        dev_id: String,
+        muted: bool,
+    },
+    SetEndpointVolumePct {
+        key: String,
+        dev_id: String,
+    },
+    StartEngine,
+    StopEngine,
+    Shutdown,
+}
+
 pub struct AudioRouter {
     shared: Arc<Mutex<SharedState>>,
     media: Arc<Mutex<MediaHolder>>,
     stop_requested: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    want_running: Arc<AtomicBool>,
     master_mute: Arc<AtomicBool>,
     devices_changed: Arc<AtomicBool>,
     ui_devices_changed: Arc<AtomicBool>,
+    device_snapshot_rev: Arc<AtomicU64>,
+    refresh_in_flight: Arc<AtomicBool>,
+    refresh_pending: Arc<AtomicBool>,
+    pending_vol_map: Arc<Mutex<BTreeMap<String, (i32, bool)>>>,
     calibration_active: Arc<AtomicBool>,
     calibration_worker_idle: Arc<AtomicBool>,
     test30_cancel: Arc<AtomicBool>,
@@ -1950,7 +1982,10 @@ pub struct AudioRouter {
     bt_woofer_ready: Arc<AtomicBool>,
     saved_prev_default_render_id: Mutex<Option<String>>,
     external_audio_probe: Mutex<(Instant, String, String)>,
+    engine_lifecycle_lock: Mutex<()>,
     threads: Mutex<(Option<JoinHandle<()>>, Option<JoinHandle<()>>)>,
+    com_tx: Mutex<Option<Sender<AsyncRouterCmd>>>,
+    com_thread: Mutex<Option<JoinHandle<()>>>,
     _device_watcher: AudioDeviceWatcher,
 }
 
@@ -1983,14 +2018,20 @@ impl AudioRouter {
             Arc::clone(&devices_changed),
             Arc::clone(&ui_devices_changed),
         );
+        let (com_tx, com_rx) = mpsc::channel();
         let router = Arc::new(Self {
             shared: Arc::new(Mutex::new(state)),
             media: Arc::new(Mutex::new(MediaHolder::default())),
             stop_requested: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
+            want_running: Arc::new(AtomicBool::new(false)),
             master_mute: Arc::new(AtomicBool::new(false)),
             devices_changed,
             ui_devices_changed,
+            device_snapshot_rev: Arc::new(AtomicU64::new(0)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+            pending_vol_map: Arc::new(Mutex::new(BTreeMap::new())),
             calibration_active: Arc::new(AtomicBool::new(false)),
             calibration_worker_idle: Arc::new(AtomicBool::new(false)),
             test30_cancel: Arc::new(AtomicBool::new(false)),
@@ -2001,10 +2042,19 @@ impl AudioRouter {
             bt_woofer_ready: Arc::new(AtomicBool::new(false)),
             saved_prev_default_render_id: Mutex::new(None),
             external_audio_probe: Mutex::new((Instant::now() - Duration::from_secs(10), String::new(), String::new())),
+            engine_lifecycle_lock: Mutex::new(()),
             threads: Mutex::new((None, None)),
+            com_tx: Mutex::new(Some(com_tx)),
+            com_thread: Mutex::new(None),
             _device_watcher,
         });
         router.refresh_devices();
+        let weak = Arc::downgrade(&router);
+        let h_com = thread::Builder::new()
+            .name("CenterStageComWorker".to_string())
+            .spawn(move || Self::run_com_worker(weak, com_rx))
+            .ok();
+        *router.com_thread.lock().unwrap() = h_com;
         router
     }
 
@@ -2060,6 +2110,41 @@ impl AudioRouter {
             return;
         }
         self.devices_changed.store(true, Ordering::Relaxed);
+        let init = AutoSyncStatus {
+            running: true,
+            completed: false,
+            used_mic: false,
+            needs_ear_guide: false,
+            current_step: "Checking wired output delay…".to_string(),
+            steps: vec![
+                AutoSyncStep {
+                    label: "Checking wired output delay…".to_string(),
+                    detail: "Preparing speakers and queuing delay check".to_string(),
+                    done: false,
+                    active: true,
+                },
+                AutoSyncStep {
+                    label: "Measuring Bluetooth delay…".to_string(),
+                    detail: String::new(),
+                    done: false,
+                    active: false,
+                },
+                AutoSyncStep {
+                    label: "Aligning Front, Center & Rear…".to_string(),
+                    detail: String::new(),
+                    done: false,
+                    active: false,
+                },
+                AutoSyncStep {
+                    label: "Locked in sync".to_string(),
+                    detail: String::new(),
+                    done: false,
+                    active: false,
+                },
+            ],
+            ..Default::default()
+        };
+        self.set_auto_sync_state(init);
         let r = Arc::clone(self);
         thread::Builder::new()
             .name("CenterStageAutoSync".to_string())
@@ -2070,7 +2155,225 @@ impl AudioRouter {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.want_running.load(Ordering::Relaxed)
+    }
+
+    pub fn device_snapshot_revision(&self) -> u64 {
+        self.device_snapshot_rev.load(Ordering::Acquire)
+    }
+
+    pub fn cached_default_render_id(&self) -> String {
+        self.shared.lock().unwrap()._default_render_id.clone()
+    }
+
+    fn enqueue_com_cmd(&self, cmd: AsyncRouterCmd) {
+        if let Some(ref tx) = *self.com_tx.lock().unwrap() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn run_com_worker(weak: Weak<AudioRouter>, rx: Receiver<AsyncRouterCmd>) {
+        // Dedicated COM MTA thread keeps UI STA / tray threads free of synchronous WASAPI blocking.
+        let _com = ComGuard::enter();
+        while let Ok(cmd) = rx.recv() {
+            if matches!(cmd, AsyncRouterCmd::Shutdown) {
+                break;
+            }
+            let Some(router) = weak.upgrade() else {
+                break;
+            };
+            match cmd {
+                AsyncRouterCmd::RefreshDevices => {
+                    loop {
+                        router.refresh_pending.store(false, Ordering::SeqCst);
+                        let _ = router.refresh_devices();
+                        if !router.refresh_pending.swap(false, Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    router.refresh_in_flight.store(false, Ordering::Release);
+                    if router.refresh_pending.load(Ordering::SeqCst)
+                        && !router.refresh_in_flight.swap(true, Ordering::SeqCst)
+                    {
+                        router.enqueue_com_cmd(AsyncRouterCmd::RefreshDevices);
+                    }
+                }
+                AsyncRouterCmd::StartupRestoreAudio {
+                    render_ids,
+                    restore_default_id,
+                } => {
+                    if !render_ids.is_empty() {
+                        let _ = crate::core_audio::restore_own_process_session_volumes(&render_ids);
+                    }
+                    if let Some(prev_id) = restore_default_id {
+                        if !prev_id.is_empty() {
+                            let cur_def = get_default_render_endpoint_id();
+                            let devs = router.cached_devices();
+                            let cur_is_virtual = !cur_def.is_empty()
+                                && devs.iter().any(|d| {
+                                    d.id.eq_ignore_ascii_case(&cur_def)
+                                        && is_virtual_audio_name(&d.name.to_lowercase())
+                                });
+                            if cur_is_virtual && set_default_render_endpoint(&prev_id).is_ok() {
+                                let _ = router.refresh_devices();
+                            }
+                        }
+                    }
+                }
+                AsyncRouterCmd::UnmuteEndpoints { ids, min_vol_pct } => {
+                    if !ids.is_empty() {
+                        let _ = unmute_render_endpoints(&ids, min_vol_pct);
+                        let _ = router.refresh_devices();
+                    }
+                }
+                AsyncRouterCmd::SetDefaultEndpoint { dev_id } => {
+                    if !dev_id.is_empty() {
+                        let _ = set_default_render_endpoint(&dev_id);
+                        let _ = router.refresh_devices();
+                    }
+                }
+                AsyncRouterCmd::SetEndpointMute { dev_id, muted } => {
+                    if !dev_id.is_empty()
+                        && crate::core_audio::set_render_endpoint_mute(&dev_id, muted).is_ok()
+                    {
+                        let mut g = router.shared.lock().unwrap();
+                        for d in &mut g.cached_devices {
+                            if d.id.eq_ignore_ascii_case(&dev_id) {
+                                d.win_muted = muted;
+                            }
+                        }
+                        router.device_snapshot_rev.fetch_add(1, Ordering::Release);
+                    }
+                }
+                AsyncRouterCmd::SetEndpointVolumePct { key, dev_id } => {
+                    let next_req = {
+                        let mut map = router.pending_vol_map.lock().unwrap();
+                        map.remove(&key)
+                    };
+                    if let Some((pct, unmute)) = next_req {
+                        if !dev_id.is_empty()
+                            && crate::core_audio::set_render_endpoint_volume_pct(&dev_id, pct)
+                                .is_ok()
+                        {
+                            if unmute {
+                                let _ = crate::core_audio::set_render_endpoint_mute(&dev_id, false);
+                            }
+                            let mut g = router.shared.lock().unwrap();
+                            for d in &mut g.cached_devices {
+                                if d.id.eq_ignore_ascii_case(&dev_id) {
+                                    d.win_volume_pct = pct.clamp(0, 100);
+                                    if unmute {
+                                        d.win_muted = false;
+                                    }
+                                }
+                            }
+                            router.device_snapshot_rev.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+                AsyncRouterCmd::StartEngine => {
+                    router.start_engine_workers_sync();
+                }
+                AsyncRouterCmd::StopEngine => {
+                    router.stop_engine_workers_sync();
+                }
+                AsyncRouterCmd::Shutdown => break,
+            }
+        }
+    }
+
+    pub fn refresh_devices_async(&self) {
+        self.refresh_pending.store(true, Ordering::SeqCst);
+        if !self.refresh_in_flight.swap(true, Ordering::SeqCst) {
+            self.enqueue_com_cmd(AsyncRouterCmd::RefreshDevices);
+        }
+    }
+
+    pub fn restore_startup_audio_async(
+        &self,
+        render_ids: Vec<String>,
+        restore_default_id: Option<String>,
+    ) {
+        self.enqueue_com_cmd(AsyncRouterCmd::StartupRestoreAudio {
+            render_ids,
+            restore_default_id,
+        });
+    }
+
+    pub fn unmute_render_endpoints_async(&self, ids: Vec<String>, min_vol_pct: i32) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.shared.lock().unwrap();
+            for d in &mut g.cached_devices {
+                if ids.iter().any(|id| d.id.eq_ignore_ascii_case(id)) {
+                    d.win_muted = false;
+                    if d.win_volume_pct < min_vol_pct {
+                        d.win_volume_pct = min_vol_pct.clamp(0, 100);
+                    }
+                }
+            }
+            self.device_snapshot_rev.fetch_add(1, Ordering::Release);
+        }
+        self.enqueue_com_cmd(AsyncRouterCmd::UnmuteEndpoints { ids, min_vol_pct });
+    }
+
+    pub fn set_default_render_endpoint_async(&self, dev_id: String) {
+        if !dev_id.is_empty() {
+            self.enqueue_com_cmd(AsyncRouterCmd::SetDefaultEndpoint { dev_id });
+        }
+    }
+
+    pub fn set_render_endpoint_mute_async(&self, dev_id: String, muted: bool) {
+        if dev_id.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.shared.lock().unwrap();
+            for d in &mut g.cached_devices {
+                if d.id.eq_ignore_ascii_case(&dev_id) {
+                    d.win_muted = muted;
+                }
+            }
+            self.device_snapshot_rev.fetch_add(1, Ordering::Release);
+        }
+        self.enqueue_com_cmd(AsyncRouterCmd::SetEndpointMute { dev_id, muted });
+    }
+
+    pub fn set_render_endpoint_volume_pct_async(
+        &self,
+        dev_id: String,
+        pct: i32,
+        unmute_if_positive: bool,
+    ) {
+        if dev_id.is_empty() {
+            return;
+        }
+        let clamped = pct.clamp(0, 100);
+        let key = dev_id.to_ascii_lowercase();
+        let should_enqueue = {
+            let mut map = self.pending_vol_map.lock().unwrap();
+            let existed = map.contains_key(&key);
+            let merged_unmute = unmute_if_positive || map.get(&key).map_or(false, |v| v.1);
+            map.insert(key.clone(), (clamped, merged_unmute));
+            !existed
+        };
+        {
+            let mut g = self.shared.lock().unwrap();
+            for d in &mut g.cached_devices {
+                if d.id.eq_ignore_ascii_case(&dev_id) {
+                    d.win_volume_pct = clamped;
+                    if unmute_if_positive && clamped > 0 {
+                        d.win_muted = false;
+                    }
+                }
+            }
+            self.device_snapshot_rev.fetch_add(1, Ordering::Release);
+        }
+        if should_enqueue {
+            self.enqueue_com_cmd(AsyncRouterCmd::SetEndpointVolumePct { key, dev_id });
+        }
     }
 
     pub fn master_mute(&self) -> bool {
@@ -2092,7 +2395,12 @@ impl AudioRouter {
         apply_scanned_device_channels(&mut list, &g.settings.scanned_device_channels);
         g.cached_devices = list.clone();
         g._default_render_id = def_id;
+        self.device_snapshot_rev.fetch_add(1, Ordering::Release);
         list
+    }
+
+    pub fn cached_devices(&self) -> Vec<AudioDeviceInfo> {
+        self.shared.lock().unwrap().cached_devices.clone()
     }
 
     pub fn update_settings(&self, incoming: AppSettings) {
@@ -2371,8 +2679,25 @@ impl AudioRouter {
     }
 
     pub fn start(self: &Arc<Self>) {
-        let mut handles = self.threads.lock().unwrap();
-        if self.running.load(Ordering::Relaxed) {
+        self.want_running.store(true, Ordering::SeqCst);
+        self.start_engine_workers_sync();
+    }
+
+    pub fn start_async(self: &Arc<Self>) {
+        self.want_running.store(true, Ordering::SeqCst);
+        {
+            let mut g = self.shared.lock().unwrap();
+            g.telemetry.running = true;
+            if g.telemetry.status == "Stopped" || g.telemetry.status == "Idle" {
+                g.telemetry.status = "Starting…".to_string();
+            }
+        }
+        self.enqueue_com_cmd(AsyncRouterCmd::StartEngine);
+    }
+
+    fn start_engine_workers_sync(self: &Arc<Self>) {
+        let _lifecycle = self.engine_lifecycle_lock.lock().unwrap();
+        if !self.want_running.load(Ordering::Acquire) || self.running.load(Ordering::Relaxed) {
             return;
         }
         self.stop_requested.store(false, Ordering::Relaxed);
@@ -2390,10 +2715,28 @@ impl AudioRouter {
             .spawn(move || r2.bt_watcher_loop())
             .ok();
 
+        let mut handles = self.threads.lock().unwrap();
         *handles = (h_worker, h_watch);
     }
 
     pub fn stop(&self) {
+        self.want_running.store(false, Ordering::SeqCst);
+        self.stop_engine_workers_sync();
+    }
+
+    pub fn stop_async(&self) {
+        self.want_running.store(false, Ordering::SeqCst);
+        self.stop_requested.store(true, Ordering::Relaxed);
+        {
+            let mut g = self.shared.lock().unwrap();
+            g.telemetry.running = false;
+            g.telemetry.status = "Stopped".to_string();
+        }
+        self.enqueue_com_cmd(AsyncRouterCmd::StopEngine);
+    }
+
+    fn stop_engine_workers_sync(&self) {
+        let _lifecycle = self.engine_lifecycle_lock.lock().unwrap();
         self.stop_requested.store(true, Ordering::Relaxed);
         let (hw, hb) = {
             let mut handles = self.threads.lock().unwrap();
@@ -2416,6 +2759,7 @@ impl AudioRouter {
         t.running = false;
         t.mode = g.mode.clone();
         t.status = "Stopped".to_string();
+        t.auto_sync = g.auto_sync.clone();
         t.media = ms;
         t.tester = TesterState {
             active: g.mode == "test",
@@ -2430,14 +2774,17 @@ impl AudioRouter {
     fn bt_watcher_loop(&self) {
         let _com = ComGuard::enter();
         while !self.stop_requested.load(Ordering::Relaxed) {
-            for _ in 0..12 {
+            for _ in 0..24 {
                 if self.stop_requested.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(100));
             }
             if self.stop_requested.load(Ordering::Relaxed) {
                 break;
+            }
+            if self.calibration_active.load(Ordering::Acquire) {
+                continue;
             }
             let s = self.shared.lock().unwrap().settings.clone();
             let miss_rear_l = s.enable_rear && !self.bt_rear_ready.load(Ordering::Relaxed);
@@ -2512,6 +2859,7 @@ impl AudioRouter {
         let start = Instant::now();
         while self.running.load(Ordering::Relaxed)
             && !self.stop_requested.load(Ordering::Relaxed)
+            && !self.test30_cancel.load(Ordering::Relaxed)
             && !self.calibration_worker_idle.load(Ordering::Acquire)
             && start.elapsed() < Duration::from_millis(timeout_ms)
         {
@@ -2714,6 +3062,7 @@ impl AudioRouter {
                 for _ in 0..15 {
                     if self.stop_requested.load(Ordering::Relaxed)
                         || self.devices_changed.load(Ordering::Relaxed)
+                        || self.calibration_active.load(Ordering::Relaxed)
                     {
                         break;
                     }
@@ -5800,7 +6149,7 @@ impl AudioRouter {
         self.set_auto_sync_state(st.clone());
 
         // Wait for worker loop to release exclusive/active WASAPI audio devices cleanly
-        self.wait_for_worker_idle(800);
+        self.wait_for_worker_idle(1600);
         thread::sleep(Duration::from_millis(45));
 
         let s = self.shared.lock().unwrap().settings.clone();
@@ -6232,7 +6581,7 @@ impl AudioRouter {
         self.set_test30_status(st.clone());
 
         // Wait for active worker loop to release WASAPI streams cleanly
-        self.wait_for_worker_idle(800);
+        self.wait_for_worker_idle(1600);
         thread::sleep(Duration::from_millis(45));
         if self.test30_cancel.load(Ordering::Relaxed) || self.stop_requested.load(Ordering::Relaxed) {
             st.running = false;
@@ -7327,7 +7676,16 @@ pub fn compute_adaptive_test_plan(
 
 impl Drop for AudioRouter {
     fn drop(&mut self) {
-        self.stop();
+        self.want_running.store(false, Ordering::SeqCst);
+        self.stop_requested.store(true, Ordering::Relaxed);
+        self.test30_cancel.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.com_tx.lock().unwrap().take() {
+            let _ = tx.send(AsyncRouterCmd::Shutdown);
+        }
+        if let Some(h) = self.com_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        self.stop_engine_workers_sync();
         self.media.lock().unwrap().decoder = None;
     }
 }
@@ -12400,5 +12758,39 @@ mod tests {
         assert_eq!(surround_3bt.max_rounds_per_bt, 7);
         assert!(surround_3bt.estimated_total_sec > 30.0);
         assert!(surround_3bt.estimated_total_sec <= 45.0);
+    }
+
+    #[test]
+    fn async_com_refresh_and_revision_monotonic() {
+        let router = AudioRouter::new(AppSettings::default());
+        let rev0 = router.device_snapshot_revision();
+        assert!(rev0 >= 1, "initial router setup must populate snapshot revision");
+        router.refresh_devices_async();
+        router.refresh_devices_async();
+        let start = Instant::now();
+        while router.device_snapshot_revision() == rev0
+            && start.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            router.device_snapshot_revision() > rev0,
+            "async refresh worker must bump snapshot revision off UI thread"
+        );
+    }
+
+    #[test]
+    fn async_volume_and_lifecycle_non_blocking() {
+        let router = AudioRouter::new(AppSettings::default());
+        let rev_before = router.device_snapshot_revision();
+        router.set_render_endpoint_volume_pct_async("nonexistent-dev".to_string(), 42, true);
+        router.set_render_endpoint_volume_pct_async("nonexistent-dev".to_string(), 75, true);
+        assert!(router.device_snapshot_revision() >= rev_before);
+
+        router.start_async();
+        assert!(router.is_running());
+        router.stop_async();
+        assert!(!router.is_running());
+        assert_eq!(router.get_telemetry().status, "Stopped");
     }
 }

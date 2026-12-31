@@ -12,10 +12,7 @@ use eframe::egui::{
 };
 
 use crate::audio_router::{apply_laptop_makeup_to_settings, detect_virtual_bridge_cable, AudioRouter};
-use crate::core_audio::{
-    get_default_render_endpoint_id, is_virtual_audio_name, set_default_render_endpoint,
-    set_render_endpoint_mute, set_render_endpoint_volume_pct, unmute_render_endpoints,
-};
+use crate::core_audio::is_virtual_audio_name;
 use crate::device_setup::{DeviceSetupState, SetupAction};
 use crate::media_decoder::{ffmpeg_path, refresh_ffmpeg_paths};
 use crate::models::{
@@ -208,6 +205,11 @@ pub struct CenterStageApp {
     media_pick_rx: Option<Receiver<String>>,
     sub_pick_rx: Option<Receiver<String>>,
     last_ui_poll_at: Instant,
+    last_store_revision: u64,
+    last_overlay_dev_rev: u64,
+    last_dev_snapshot_rev: u64,
+    recording_overlay_hotkey: bool,
+    overlay_hotkey_draft: String,
     device_setup: DeviceSetupState,
     profile_picker: ProfilePickerState,
     return_to_profile_picker: bool,
@@ -228,28 +230,25 @@ impl CenterStageApp {
     ) -> Self {
         apply_studio_theme(&cc.egui_ctx);
         let mut settings = store.get();
-        let mut devices = router.refresh_devices();
+        let devices = router.cached_devices();
+        let last_dev_snapshot_rev = router.device_snapshot_revision();
         let render_ids: Vec<String> = devices
             .iter()
             .filter(|d| d.flow == "render" && d.is_active())
             .map(|d| d.id.clone())
             .collect();
-        let _ = crate::core_audio::restore_own_process_session_volumes(&render_ids);
-        if !settings.virtual_master_output && !settings.virtual_master_prev_default_id.is_empty() {
-            let cur_def = get_default_render_endpoint_id();
-            let cur_is_virtual = !cur_def.is_empty()
-                && devices.iter().any(|d| {
-                    d.id.eq_ignore_ascii_case(&cur_def)
-                        && is_virtual_audio_name(&d.name.to_lowercase())
-                });
-            if cur_is_virtual {
-                let _ = set_default_render_endpoint(&settings.virtual_master_prev_default_id);
-                devices = router.refresh_devices();
-            }
+        let restore_prev_id = if !settings.virtual_master_output
+            && !settings.virtual_master_prev_default_id.is_empty()
+        {
+            let prev = settings.virtual_master_prev_default_id.clone();
             settings.virtual_master_prev_default_id.clear();
             settings = store.save(settings, true);
             router.update_settings(settings.clone());
-        }
+            Some(prev)
+        } else {
+            None
+        };
+        router.restore_startup_audio_async(render_ids, restore_prev_id);
         let telemetry = router.get_telemetry();
         let master_mute = router.master_mute();
 
@@ -276,6 +275,9 @@ impl CenterStageApp {
             SpeakerRole::Center
         };
         let adv_draft_multi_bt = settings.allow_multi_bt;
+        let last_store_revision = store.revision();
+        let last_overlay_dev_rev = crate::hotkey_overlay::external_device_revision();
+        let overlay_hotkey_draft = settings.volume_overlay_hotkey.clone();
 
         Self {
             store,
@@ -324,6 +326,11 @@ impl CenterStageApp {
             media_pick_rx: None,
             sub_pick_rx: None,
             last_ui_poll_at: Instant::now(),
+            last_store_revision,
+            last_overlay_dev_rev,
+            last_dev_snapshot_rev,
+            recording_overlay_hotkey: false,
+            overlay_hotkey_draft,
             device_setup,
             profile_picker,
             return_to_profile_picker: false,
@@ -340,6 +347,7 @@ impl CenterStageApp {
 
     fn commit_settings(&mut self, persist: bool) {
         self.settings = self.store.save(self.settings.clone(), persist);
+        self.last_store_revision = self.store.revision();
         self.router.update_settings(self.settings.clone());
         if persist {
             self.save_dirty_at = None;
@@ -347,6 +355,70 @@ impl CenterStageApp {
         } else {
             self.save_dirty_at = Some(Instant::now() + Duration::from_millis(380));
             self.save_status = "Updating...".to_string();
+        }
+    }
+
+    fn apply_overlay_hotkey_change(&mut self, enabled: bool, raw_hotkey: &str) -> Result<(), String> {
+        let trimmed = raw_hotkey.trim();
+        let canonical = if trimmed.is_empty() {
+            crate::hotkey_overlay::DEFAULT_OVERLAY_HOTKEY.to_string()
+        } else {
+            crate::hotkey_overlay::parse_hotkey_spec(trimmed)?.canonical
+        };
+        self.settings.volume_overlay_enabled = enabled;
+        self.settings.volume_overlay_hotkey = canonical.clone();
+        self.overlay_hotkey_draft = canonical;
+        self.commit_settings(true);
+        crate::hotkey_overlay::set_recording_pause(false);
+        crate::hotkey_overlay::notify_settings_changed();
+        Ok(())
+    }
+
+    fn poll_hotkey_recorder(&mut self, ctx: &egui::Context) {
+        if !self.recording_overlay_hotkey {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            } = ev
+            {
+                let effective_key = if matches!(key, egui::Key::Escape) {
+                    key
+                } else {
+                    physical_key.unwrap_or(key)
+                };
+                if effective_key == egui::Key::Escape
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.shift
+                {
+                    self.recording_overlay_hotkey = false;
+                    crate::hotkey_overlay::set_recording_pause(false);
+                    self.show_toast("Shortcut recording cancelled", false);
+                    return;
+                }
+                match crate::hotkey_overlay::format_egui_key_as_hotkey(effective_key, modifiers) {
+                    Ok(canon) => {
+                        self.recording_overlay_hotkey = false;
+                        if let Err(e) = self.apply_overlay_hotkey_change(true, &canon) {
+                            self.show_toast(e, true);
+                        } else {
+                            self.show_toast(format!("Global volume overlay shortcut set to {canon}"), false);
+                        }
+                        return;
+                    }
+                    Err(hint) => {
+                        self.show_toast(hint, true);
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -398,8 +470,13 @@ impl CenterStageApp {
         }
         if self.router.take_ui_device_changed() {
             self.device_setup.on_os_device_change(&self.settings);
+            self.router.refresh_devices_async();
+        }
+        let snap_rev = self.router.device_snapshot_revision();
+        if snap_rev != self.last_dev_snapshot_rev {
+            self.last_dev_snapshot_rev = snap_rev;
+            self.devices = self.router.cached_devices();
             if self.profile_picker.visible {
-                self.devices = self.router.refresh_devices();
                 self.profile_picker.sync_with_devices(&self.devices);
             }
         }
@@ -407,6 +484,19 @@ impl CenterStageApp {
             && self.device_setup.cached_audio_devices.len() != self.devices.len()
         {
             self.devices = self.device_setup.cached_audio_devices.clone();
+        }
+
+        let store_rev = self.store.revision();
+        if store_rev != self.last_store_revision {
+            self.settings = self.store.get();
+            self.last_store_revision = store_rev;
+            self.overlay_hotkey_draft = self.settings.volume_overlay_hotkey.clone();
+        }
+        let ov_dev_rev = crate::hotkey_overlay::external_device_revision();
+        if ov_dev_rev != self.last_overlay_dev_rev {
+            self.last_overlay_dev_rev = ov_dev_rev;
+            self.devices = self.router.cached_devices();
+            self.router.refresh_devices_async();
         }
 
         // Throttle telemetry polling & peak decay smoothly (~30 fps cap) to eliminate UI frame overhead
@@ -582,44 +672,55 @@ impl CenterStageApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        ctx.input(|inp| {
-            if self.active_tab == NavTab::RoutingMedia && self.telemetry.media.loaded {
-                if inp.key_pressed(egui::Key::Space) {
-                    let act = if self.telemetry.media.playing { "pause" } else { "play" };
-                    self.router.control_media(act, 0.0);
-                    return;
-                } else if inp.key_pressed(egui::Key::ArrowLeft) {
-                    let tgt = (self.telemetry.media.position_sec - 10.0).max(0.0);
-                    self.router.control_media("seek", tgt);
-                } else if inp.key_pressed(egui::Key::ArrowRight) {
-                    let dur = self.telemetry.media.duration_sec.max(0.0);
-                    let tgt = (self.telemetry.media.position_sec + 10.0).min(dur);
-                    self.router.control_media("seek", tgt);
-                } else if inp.key_pressed(egui::Key::F) {
-                    self.fullscreen = !self.fullscreen;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
-                } else if inp.key_pressed(egui::Key::Escape) && self.fullscreen {
-                    self.fullscreen = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                }
-            } else if inp.key_pressed(egui::Key::Space)
-                && ctx.memory(|m| m.focused().is_none())
-                && !self.show_welcome_onboarding
-                && !self.profile_picker.visible
-                && !self.device_setup.visible
-                && !self.test30_status.running
-                && !self.focused_test_flow
-            {
-                if self.telemetry.running {
-                    self.router.stop();
-                } else {
-                    self.router.start();
-                }
-            }
-            if inp.key_pressed(egui::Key::M) && ctx.memory(|m| m.focused().is_none()) {
-                self.router.set_master_mute(!self.master_mute);
-            }
+        // Snapshot focus & key presses separately so egui's non-reentrant Context RwLock never self-deadlocks.
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        let (k_space, k_left, k_right, k_f, k_esc, k_m) = ctx.input(|inp| {
+            (
+                inp.key_pressed(egui::Key::Space),
+                inp.key_pressed(egui::Key::ArrowLeft),
+                inp.key_pressed(egui::Key::ArrowRight),
+                inp.key_pressed(egui::Key::F),
+                inp.key_pressed(egui::Key::Escape),
+                inp.key_pressed(egui::Key::M),
+            )
         });
+        if self.active_tab == NavTab::RoutingMedia && self.telemetry.media.loaded {
+            if k_space {
+                let act = if self.telemetry.media.playing { "pause" } else { "play" };
+                self.router.control_media(act, 0.0);
+                return;
+            } else if k_left {
+                let tgt = (self.telemetry.media.position_sec - 10.0).max(0.0);
+                self.router.control_media("seek", tgt);
+            } else if k_right {
+                let dur = self.telemetry.media.duration_sec.max(0.0);
+                let tgt = (self.telemetry.media.position_sec + 10.0).min(dur);
+                self.router.control_media("seek", tgt);
+            } else if k_f {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            } else if k_esc && self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+        } else if k_space
+            && nothing_focused
+            && !self.show_welcome_onboarding
+            && !self.profile_picker.visible
+            && !self.device_setup.visible
+            && !self.test30_status.running
+            && !self.focused_test_flow
+        {
+            if self.telemetry.running {
+                self.router.stop_async();
+            } else {
+                self.router.start_async();
+            }
+            self.telemetry = self.router.get_telemetry();
+        }
+        if k_m && nothing_focused {
+            self.router.set_master_mute(!self.master_mute);
+        }
     }
 
     fn render_sidebar(&mut self, ui: &mut Ui) {
@@ -806,10 +907,11 @@ impl CenterStageApp {
                     "Space to toggle Pause / Resume engine",
                 ) {
                     if self.telemetry.running {
-                        self.router.stop();
+                        self.router.stop_async();
                     } else {
-                        self.router.start();
+                        self.router.start_async();
                     }
+                    self.telemetry = self.router.get_telemetry();
                 }
 
                 let mute_icon = if self.master_mute {
@@ -1015,10 +1117,18 @@ impl CenterStageApp {
                                 .filter(|d| d.flow == "render")
                                 .map(|d| d.id.clone())
                                 .collect();
-                            let cnt = unmute_render_endpoints(&ids, 80);
-                            self.devices = self.router.refresh_devices();
+                            let cnt = ids.len();
+                            for d in &mut self.devices {
+                                if d.flow == "render" {
+                                    d.win_muted = false;
+                                    if d.win_volume_pct < 80 {
+                                        d.win_volume_pct = 80;
+                                    }
+                                }
+                            }
+                            self.router.unmute_render_endpoints_async(ids, 80);
                             self.show_toast(
-                                format!("Updated Windows volume on {cnt} speaker(s)"),
+                                format!("Raising Windows volume to >=80% on {cnt} speaker(s)…"),
                                 false,
                             );
                         }
@@ -2110,6 +2220,9 @@ impl CenterStageApp {
         });
 
         ui.add_space(12.0);
+        self.render_volume_overlay_controls(ui, true);
+
+        ui.add_space(12.0);
         self.render_matrix_card(ui);
 
         if persist_dirty {
@@ -2145,11 +2258,8 @@ impl CenterStageApp {
                             ACCENT_CYAN,
                             "Rescan Windows audio endpoints",
                         ) {
-                            self.devices = self.router.refresh_devices();
-                            self.show_toast(
-                                format!("Refreshed devices ({} found)", self.devices.len()),
-                                false,
-                            );
+                            self.router.refresh_devices_async();
+                            self.show_toast("Refreshing Windows audio devices…", false);
                         }
                         if action_button(
                             ui,
@@ -2386,6 +2496,7 @@ impl CenterStageApp {
                             {
                                 self.show_sync_steps = true;
                                 self.router.start_auto_sync();
+                                self.telemetry.auto_sync = self.router.get_auto_sync_status();
                             }
                         });
                     });
@@ -3857,7 +3968,8 @@ impl CenterStageApp {
                 ) {
                     self.active_test_channel = "none".to_string();
                     self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                    self.devices = self.router.refresh_devices();
+                    self.devices = self.router.cached_devices();
+                    self.router.refresh_devices_async();
                     self.device_setup.open_reconfigure(&self.settings, &self.devices);
                 }
             });
@@ -3978,9 +4090,8 @@ impl CenterStageApp {
                                 "Align Windows default output so other apps feed CenterStage capture",
                             )
                         {
-                            let _ = crate::core_audio::set_default_render_endpoint(&cap_id);
-                            self.devices = self.router.refresh_devices();
-                            self.show_toast(&format!("Switched Windows default output to {cap_name}"), false);
+                            self.router.set_default_render_endpoint_async(cap_id);
+                            self.show_toast(&format!("Switching Windows default output to {cap_name}…"), false);
                         }
                         if !quiet_or_muted.is_empty()
                             && action_button(
@@ -3992,12 +4103,17 @@ impl CenterStageApp {
                                 "Unmute and raise quiet connected Windows speaker volume to 80% so tones are audible",
                             )
                         {
-                            for (id, _) in &quiet_or_muted {
-                                let _ = crate::core_audio::set_render_endpoint_mute(id, false);
-                                let _ = crate::core_audio::set_render_endpoint_volume_pct(id, 80);
+                            let q_ids: Vec<String> = quiet_or_muted.iter().map(|(id, _)| id.clone()).collect();
+                            for d in &mut self.devices {
+                                if q_ids.iter().any(|id| d.id.eq_ignore_ascii_case(id)) {
+                                    d.win_muted = false;
+                                    if d.win_volume_pct < 80 {
+                                        d.win_volume_pct = 80;
+                                    }
+                                }
                             }
-                            self.devices = self.router.refresh_devices();
-                            self.show_toast("Unmuted and set active speakers to 80% in Windows", false);
+                            self.router.unmute_render_endpoints_async(q_ids, 80);
+                            self.show_toast("Unmuting and raising active speakers to 80% in Windows…", false);
                         }
                         if self.active_test_channel != "none"
                             && action_button(
@@ -4563,6 +4679,7 @@ impl CenterStageApp {
                             self.show_sync_steps = true;
                             self.dismissed_ear_guide = false;
                             self.router.start_auto_sync();
+                            self.telemetry.auto_sync = self.router.get_auto_sync_status();
                         }
                     });
                 });
@@ -5605,7 +5722,8 @@ impl CenterStageApp {
                     self.show_welcome_onboarding = false;
                     self.settings.seen_instruction_screen = true;
                     self.commit_settings(true);
-                    self.devices = self.router.refresh_devices();
+                    self.devices = self.router.cached_devices();
+                    self.router.refresh_devices_async();
                     self.profile_picker.open(&self.settings, &self.devices);
                 }
 
@@ -5820,7 +5938,8 @@ impl CenterStageApp {
                                             "Go back and change speaker profile or channel layout",
                                         ) {
                                             self.focused_test_flow = false;
-                                            self.devices = self.router.refresh_devices();
+                                            self.devices = self.router.cached_devices();
+                                            self.router.refresh_devices_async();
                                             self.profile_picker.open(&self.settings, &self.devices);
                                         }
                                     });
@@ -5900,7 +6019,8 @@ impl CenterStageApp {
                         ACCENT_CYAN,
                     ) {
                         self.show_welcome_onboarding = false;
-                        self.devices = self.router.refresh_devices();
+                        self.devices = self.router.cached_devices();
+                        self.router.refresh_devices_async();
                         self.device_setup.open_reconfigure(&self.settings, &self.devices);
                     }
 
@@ -6013,7 +6133,8 @@ impl CenterStageApp {
                         ) {
                             self.active_test_channel = "none".to_string();
                             self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                            self.devices = self.router.refresh_devices();
+                            self.devices = self.router.cached_devices();
+                            self.router.refresh_devices_async();
                             self.device_setup.open_reconfigure(&self.settings, &self.devices);
                         }
 
@@ -6027,7 +6148,8 @@ impl CenterStageApp {
                         ) {
                             self.active_test_channel = "none".to_string();
                             self.router.set_tester(false, "none", 0.0, self.tester_vol);
-                            self.devices = self.router.refresh_devices();
+                            self.devices = self.router.cached_devices();
+                            self.router.refresh_devices_async();
                             self.profile_picker.open(&self.settings, &self.devices);
                         }
 
@@ -6055,7 +6177,12 @@ impl CenterStageApp {
 impl eframe::App for CenterStageApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_async();
-        if !self.device_setup.visible && !self.profile_picker.visible && !self.show_welcome_onboarding {
+        self.poll_hotkey_recorder(ctx);
+        if !self.recording_overlay_hotkey
+            && !self.device_setup.visible
+            && !self.profile_picker.visible
+            && !self.show_welcome_onboarding
+        {
             self.handle_shortcuts(ctx);
         }
 
@@ -6256,7 +6383,8 @@ impl eframe::App for CenterStageApp {
                         self.show_toast("Speaker setup saved — ready to test & sync", false);
                     } else if self.return_to_profile_picker {
                         self.return_to_profile_picker = false;
-                        self.devices = self.router.refresh_devices();
+                        self.devices = self.router.cached_devices();
+                        self.router.refresh_devices_async();
                         self.profile_picker.open(&self.settings, &self.devices);
                         self.show_toast("Devices updated — pick your speaker profile", false);
                     } else {
@@ -6271,7 +6399,8 @@ impl eframe::App for CenterStageApp {
                     self.device_setup.visible = false;
                     if self.return_to_profile_picker {
                         self.return_to_profile_picker = false;
-                        self.devices = self.router.refresh_devices();
+                        self.devices = self.router.cached_devices();
+                        self.router.refresh_devices_async();
                         self.profile_picker.sync_with_devices(&self.devices);
                         self.profile_picker.visible = true;
                     } else {
@@ -6307,8 +6436,10 @@ impl eframe::App for CenterStageApp {
             );
             match act {
                 ProfilePickerAction::RefreshDevices => {
-                    self.devices = self.router.refresh_devices();
+                    self.devices = self.router.cached_devices();
                     self.profile_picker.sync_with_devices(&self.devices);
+                    self.router.refresh_devices_async();
+                    self.show_toast("Refreshing connected speakers…", false);
                 }
                 ProfilePickerAction::SetDeviceChannels {
                     device_id,
@@ -6348,7 +6479,8 @@ impl eframe::App for CenterStageApp {
                     self.stop_setup_test_tone();
                     self.return_to_profile_picker = true;
                     self.profile_picker.visible = false;
-                    self.devices = self.router.refresh_devices();
+                    self.devices = self.router.cached_devices();
+                    self.router.refresh_devices_async();
                     self.device_setup.open_reconfigure(&self.settings, &self.devices);
                 }
                 ProfilePickerAction::TestDeviceTone(dev_id, role, bus) => {
@@ -6649,6 +6781,7 @@ impl eframe::App for CenterStageApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.video_player.clear();
+        self.router.stop_30s_test();
         self.router.stop();
         if !self.settings.virtual_master_prev_default_id.is_empty() {
             self.settings.virtual_master_prev_default_id.clear();
@@ -6659,7 +6792,7 @@ impl eframe::App for CenterStageApp {
 
 impl CenterStageApp {
     fn activate_virtual_master_bridge(&mut self, c: &crate::models::VirtualBridgeCableInfo) {
-        let cur_def = get_default_render_endpoint_id();
+        let cur_def = self.router.cached_default_render_id();
         if !cur_def.is_empty()
             && !cur_def.eq_ignore_ascii_case(&c.render_id)
             && !self.devices.iter().any(|d| {
@@ -6771,12 +6904,8 @@ impl CenterStageApp {
                                 ACCENT_CYAN,
                                 "Rescan Windows audio devices for VB-Audio Virtual Cable or Voicemeeter",
                             ) {
-                                self.devices = self.router.refresh_devices();
-                                if detect_virtual_bridge_cable(&self.devices).is_some() {
-                                    self.show_toast("Detected virtual audio cable driver!", false);
-                                } else {
-                                    self.show_toast("No virtual audio cable detected yet", false);
-                                }
+                                self.router.refresh_devices_async();
+                                self.show_toast("Scanning Windows audio devices for virtual cable drivers…", false);
                             }
                         });
                     }
@@ -7095,6 +7224,9 @@ impl CenterStageApp {
             && self.settings.configured_speakers.iter().any(|p| p.role == SpeakerRole::FrontRight))
             || has_split_front_telemetry(&self.telemetry);
 
+        self.render_volume_overlay_controls(ui, false);
+        ui.add_space(5.0);
+
         ui.columns(2, |cols| {
             // Left Column: All Connected Windows Devices (Hardware Volume 0-100% + Mute + CenterStage Trim)
             studio_card(&mut cols[0], |ui| {
@@ -7117,11 +7249,8 @@ impl CenterStageApp {
                             ACCENT_CYAN,
                             "Rescan active Windows audio devices and sync Windows volumes",
                         ) {
-                            self.devices = self.router.refresh_devices();
-                            self.show_toast(
-                                format!("Refreshed devices ({} found)", self.devices.len()),
-                                false,
-                            );
+                            self.router.refresh_devices_async();
+                            self.show_toast("Refreshing Windows audio devices…", false);
                         }
                         if action_button(
                             ui,
@@ -7135,10 +7264,16 @@ impl CenterStageApp {
                                 .into_iter()
                                 .map(|d| d.id)
                                 .collect();
-                            let cnt = unmute_render_endpoints(&ids, 100);
-                            self.devices = self.router.refresh_devices();
+                            let cnt = ids.len();
+                            for d in &mut self.devices {
+                                if ids.iter().any(|id| d.id.eq_ignore_ascii_case(id)) {
+                                    d.win_muted = false;
+                                    d.win_volume_pct = 100;
+                                }
+                            }
+                            self.router.unmute_render_endpoints_async(ids, 100);
                             self.show_toast(
-                                format!("Updated Windows volume on {cnt} speaker(s)"),
+                                format!("Setting Windows volume to 100% on {cnt} speaker(s)…"),
                                 false,
                             );
                         }
@@ -7287,11 +7422,10 @@ impl CenterStageApp {
                                             .clicked()
                                         {
                                             let next_m = !win_muted;
-                                            if set_render_endpoint_mute(&dev.id, next_m).is_ok() {
-                                                win_muted = next_m;
-                                                if let Some(d_mut) = self.devices.iter_mut().find(|x| x.id == dev.id) {
-                                                    d_mut.win_muted = next_m;
-                                                }
+                                            self.router.set_render_endpoint_mute_async(dev.id.clone(), next_m);
+                                            win_muted = next_m;
+                                            if let Some(d_mut) = self.devices.iter_mut().find(|x| x.id == dev.id) {
+                                                d_mut.win_muted = next_m;
                                             }
                                         }
                                     });
@@ -7327,9 +7461,14 @@ impl CenterStageApp {
                                 );
                                 if wc {
                                     let next_pct = win_f.round().clamp(0.0, 100.0) as i32;
-                                    if next_pct != win_pct && set_render_endpoint_volume_pct(&dev.id, next_pct).is_ok() {
-                                        if win_muted && next_pct > 0 {
-                                            let _ = set_render_endpoint_mute(&dev.id, false);
+                                    if next_pct != win_pct {
+                                        let clear_mute = win_muted && next_pct > 0;
+                                        self.router.set_render_endpoint_volume_pct_async(
+                                            dev.id.clone(),
+                                            next_pct,
+                                            clear_mute,
+                                        );
+                                        if clear_mute {
                                             win_muted = false;
                                         }
                                         if let Some(d_mut) = self.devices.iter_mut().find(|x| x.id == dev.id) {
@@ -7423,13 +7562,13 @@ impl CenterStageApp {
                         .size(11.6)
                         .color(TEXT_MUTED),
                 );
-                ui.add_space(8.0);
+                ui.add_space(5.0);
 
                 // Master Volume Bar
                 Frame::none()
                     .fill(BG_SUBCARD)
                     .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .inner_margin(Margin::symmetric(12.0, 5.0))
                     .rounding(Rounding::same(10.0))
                     .show(ui, |ui| {
                         let mut mv_pct = (self.settings.master_volume * 100.0) as f32;
@@ -7453,7 +7592,7 @@ impl CenterStageApp {
                         }
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 // 2x3 Grid of All Surround Channels
                 ui.columns(2, |gcols| {
@@ -7514,8 +7653,8 @@ impl CenterStageApp {
                     live_dirty |= ld;
                     persist_dirty |= pd;
 
-                    gcols[0].add_space(8.0);
-                    gcols[1].add_space(8.0);
+                    gcols[0].add_space(5.0);
+                    gcols[1].add_space(5.0);
 
                     // Row 2 Col 0: Center (Dialogue)
                     let (ld, pd) = channel_mixer_tile(
@@ -7560,8 +7699,8 @@ impl CenterStageApp {
                     live_dirty |= ld;
                     persist_dirty |= pd;
 
-                    gcols[0].add_space(8.0);
-                    gcols[1].add_space(8.0);
+                    gcols[0].add_space(5.0);
+                    gcols[1].add_space(5.0);
 
                     // Row 3 Col 0: Rear Left
                     let mut rear_en = self.settings.enable_rear;
@@ -7637,6 +7776,211 @@ impl CenterStageApp {
             }
         }
     }
+
+    fn render_volume_overlay_controls(&mut self, ui: &mut Ui, full_presets: bool) {
+        let hk_status = crate::hotkey_overlay::hotkey_status();
+        let pad_v = if full_presets { 14.0 } else { 8.0 };
+        Frame::none()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+            .inner_margin(Margin::symmetric(14.0, pad_v))
+            .rounding(Rounding::same(12.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(3.0, 15.0), Sense::hover());
+                    ui.painter().rect_filled(bar_r, Rounding::same(1.5), ACCENT_AMBER);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Quick Volume Overlay")
+                            .size(13.2)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+
+                    let (badge_txt, badge_col) = if !self.settings.volume_overlay_enabled {
+                        ("Disabled".to_string(), TEXT_DIM)
+                    } else if hk_status.paused {
+                        ("Listening...".to_string(), ACCENT_AMBER)
+                    } else if hk_status.registered {
+                        (format!("Active · {}", hk_status.active_hotkey), STATUS_SUCCESS)
+                    } else if !hk_status.error.is_empty() {
+                        ("Conflict".to_string(), STATUS_RED)
+                    } else {
+                        (hk_status.active_hotkey.clone(), TEXT_MUTED)
+                    };
+                    Frame::none()
+                        .fill(badge_col.linear_multiply(0.14))
+                        .stroke(Stroke::new(0.8_f32, badge_col.linear_multiply(0.55)))
+                        .inner_margin(Margin::symmetric(7.0, 2.0))
+                        .rounding(Rounding::same(99.0))
+                        .show(ui, |ui| {
+                            let resp = ui.label(RichText::new(badge_txt).size(10.0).strong().color(badge_col));
+                            if !hk_status.error.is_empty() {
+                                resp.on_hover_text(&hk_status.error);
+                            }
+                        });
+
+                    if !full_presets {
+                        let rec_lbl = if self.recording_overlay_hotkey {
+                            "Press Ctrl/Alt+Key (Esc)..."
+                        } else {
+                            "Set Custom Key"
+                        };
+                        if action_button(
+                            ui,
+                            None,
+                            rec_lbl,
+                            self.recording_overlay_hotkey,
+                            ACCENT_AMBER,
+                            "Click, then press your custom shortcut (e.g. Ctrl+Shift+., Ctrl+Alt+V, or F9)",
+                        ) {
+                            self.recording_overlay_hotkey = !self.recording_overlay_hotkey;
+                            crate::hotkey_overlay::set_recording_pause(self.recording_overlay_hotkey);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.overlay_hotkey_draft)
+                                .desired_width(102.0)
+                                .hint_text("Ctrl+Shift+."),
+                        );
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Check),
+                            "Apply",
+                            false,
+                            ACCENT_CYAN,
+                            "Apply typed shortcut (e.g. Ctrl+Shift+., Ctrl+Alt+V, Alt+Shift+., F9)",
+                        ) {
+                            self.recording_overlay_hotkey = false;
+                            let draft = self.overlay_hotkey_draft.clone();
+                            match self.apply_overlay_hotkey_change(true, &draft) {
+                                Ok(()) => {
+                                    let cur = self.settings.volume_overlay_hotkey.clone();
+                                    self.show_toast(format!("Overlay shortcut updated to {cur}"), false);
+                                }
+                                Err(err) => self.show_toast(err, true),
+                            }
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut en = self.settings.volume_overlay_enabled;
+                        if toggle_switch(
+                            ui,
+                            if full_presets { "ov_en_adv" } else { "ov_en_ch" },
+                            &mut en,
+                            ACCENT_CYAN,
+                            "Enable or disable the global Quick Volume Overlay shortcut",
+                        ) {
+                            let cur = self.settings.volume_overlay_hotkey.clone();
+                            if let Err(e) = self.apply_overlay_hotkey_change(en, &cur) {
+                                self.show_toast(e, true);
+                            } else {
+                                self.show_toast(
+                                    if en {
+                                        format!("Quick Volume Overlay enabled ({})", self.settings.volume_overlay_hotkey)
+                                    } else {
+                                        "Quick Volume Overlay disabled".to_string()
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        ui.label(RichText::new("Enable").size(11.2).color(TEXT_MUTED));
+                        ui.add_space(4.0);
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Sliders),
+                            "Preview",
+                            false,
+                            ACCENT_CYAN,
+                            "Open the floating Quick Volume Overlay right now",
+                        ) {
+                            crate::hotkey_overlay::open_overlay_now();
+                        }
+                    });
+                });
+
+                if full_presets {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Pop up a compact volume widget for all connected speakers over Chrome, YouTube, VLC, or desktop.")
+                            .size(11.3)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let rec_lbl = if self.recording_overlay_hotkey {
+                            "Listening... Press Ctrl/Alt + Key (Esc cancels)"
+                        } else {
+                            "Set Custom Key"
+                        };
+                        if action_button(
+                            ui,
+                            None,
+                            rec_lbl,
+                            self.recording_overlay_hotkey,
+                            ACCENT_AMBER,
+                            "Click, then press your preferred shortcut (e.g. Ctrl+Shift+., Ctrl+Alt+V, or F9)",
+                        ) {
+                            self.recording_overlay_hotkey = !self.recording_overlay_hotkey;
+                            crate::hotkey_overlay::set_recording_pause(self.recording_overlay_hotkey);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.overlay_hotkey_draft)
+                                .desired_width(126.0)
+                                .hint_text("Ctrl+Shift+."),
+                        );
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Check),
+                            "Apply",
+                            false,
+                            ACCENT_CYAN,
+                            "Apply typed custom shortcut (examples: Ctrl+Shift+., Ctrl+Alt+V, Alt+Shift+., F9)",
+                        ) {
+                            self.recording_overlay_hotkey = false;
+                            let draft = self.overlay_hotkey_draft.clone();
+                            match self.apply_overlay_hotkey_change(true, &draft) {
+                                Ok(()) => {
+                                    let cur = self.settings.volume_overlay_hotkey.clone();
+                                    self.show_toast(format!("Overlay shortcut updated to {cur}"), false);
+                                }
+                                Err(err) => self.show_toast(err, true),
+                            }
+                        }
+                        ui.add_space(4.0);
+                        for preset in ["Ctrl+Shift+.", "Ctrl+Alt+V", "Alt+Shift+.", "F9"] {
+                            let is_cur = self.settings.volume_overlay_hotkey.eq_ignore_ascii_case(preset);
+                            if action_button(
+                                ui,
+                                None,
+                                preset,
+                                is_cur,
+                                ACCENT_AMBER,
+                                &format!("Set shortcut to {preset}"),
+                            ) {
+                                self.recording_overlay_hotkey = false;
+                                if let Err(err) = self.apply_overlay_hotkey_change(true, preset) {
+                                    self.show_toast(err, true);
+                                } else {
+                                    self.show_toast(format!("Overlay shortcut set to {preset}"), false);
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if !hk_status.error.is_empty() && self.settings.volume_overlay_enabled && !hk_status.paused {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&hk_status.error)
+                            .size(10.8)
+                            .color(STATUS_RED),
+                    );
+                }
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7663,7 +8007,7 @@ fn channel_mixer_tile(
     Frame::none()
         .fill(BG_SUBCARD)
         .stroke(Stroke::new(1.0_f32, BORDER_LINE))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .inner_margin(Margin::symmetric(10.0, 5.0))
         .rounding(Rounding::same(10.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -7706,7 +8050,7 @@ fn channel_mixer_tile(
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
             ui.painter().rect_filled(mr, Rounding::same(2.0), BG_WELL);
             if !is_muted && level > 0.002 {
@@ -7718,7 +8062,7 @@ fn channel_mixer_tile(
                 );
             }
 
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let mut v = *gain_db as f32;
             let (c, s) = studio_slider(
                 ui,

@@ -6,6 +6,7 @@ mod brand_icon;
 mod core_audio;
 mod device_setup;
 mod dsp;
+mod hotkey_overlay;
 mod media_decoder;
 mod models;
 mod profile_picker;
@@ -35,8 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_RESTORE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::app_ui::{CenterStageApp, FilePickerFn};
@@ -51,6 +52,7 @@ const CMD_OPEN_CONSOLE: usize = 1001;
 const CMD_MUTE_OUTPUT: usize = 1002;
 const CMD_TOGGLE_ENGINE: usize = 1003;
 const CMD_EXIT: usize = 1004;
+const CMD_QUICK_OVERLAY: usize = 1005;
 
 struct TrayCtx {
     router: Arc<AudioRouter>,
@@ -92,6 +94,11 @@ fn main() {
     let _ = TRAY_CTX.set(TrayCtx {
         router: Arc::clone(&router),
     });
+    hotkey_overlay::init_overlay_controller(
+        Arc::clone(&store),
+        Arc::clone(&router),
+        focus_existing_window,
+    );
 
     router.start();
     let tray_thread = thread::spawn(run_win32_tray_loop);
@@ -299,6 +306,7 @@ fn run_win32_tray_loop() {
         let tip_len = tip.len().min(nid.szTip.len());
         nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        hotkey_overlay::on_tray_created(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -331,12 +339,13 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(ctx) = TRAY_CTX.get() {
                 match id {
                     CMD_OPEN_CONSOLE => focus_existing_window(),
+                    CMD_QUICK_OVERLAY => hotkey_overlay::on_tray_open_overlay(),
                     CMD_MUTE_OUTPUT => ctx.router.set_master_mute(!ctx.router.master_mute()),
                     CMD_TOGGLE_ENGINE => {
                         if ctx.router.is_running() {
-                            ctx.router.stop();
+                            ctx.router.stop_async();
                         } else {
-                            ctx.router.start();
+                            ctx.router.start_async();
                         }
                     }
                     CMD_EXIT => {
@@ -348,7 +357,20 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_HOTKEY => {
+            hotkey_overlay::on_tray_hotkey(wparam.0 as i32);
+            LRESULT(0)
+        }
+        hotkey_overlay::WM_UPDATE_HOTKEY => {
+            hotkey_overlay::on_tray_update_hotkey(hwnd);
+            LRESULT(0)
+        }
+        hotkey_overlay::WM_OPEN_VOLUME_OVERLAY => {
+            hotkey_overlay::on_tray_open_overlay();
+            LRESULT(0)
+        }
         WM_REQUEST_EXIT | WM_DESTROY => {
+            hotkey_overlay::on_tray_destroy(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -361,6 +383,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         return;
     };
     let open_w = to_wide("Open CenterStage Window");
+    let hud_w = to_wide("Quick Volume Overlay");
     let mute_w = to_wide("Mute Output");
     let eng_w = to_wide("Pause / Resume Engine");
     let exit_w = to_wide("Exit CenterStage Audio");
@@ -369,6 +392,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mute_flags = MF_STRING | if is_muted { MF_CHECKED } else { MF_UNCHECKED };
 
     let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_CONSOLE, PCWSTR(open_w.as_ptr()));
+    let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUICK_OVERLAY, PCWSTR(hud_w.as_ptr()));
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(hmenu, mute_flags, CMD_MUTE_OUTPUT, PCWSTR(mute_w.as_ptr()));
     let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_ENGINE, PCWSTR(eng_w.as_ptr()));

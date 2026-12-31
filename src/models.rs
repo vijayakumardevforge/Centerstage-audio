@@ -361,6 +361,10 @@ pub struct AppSettings {
     pub laptop_delay_ms: f64,
     pub latency_mode: String,
     pub auto_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub volume_overlay_enabled: bool,
+    #[serde(default = "default_overlay_hotkey")]
+    pub volume_overlay_hotkey: String,
     #[serde(default = "default_false")]
     pub virtual_master_output: bool,
     #[serde(default)]
@@ -393,6 +397,10 @@ fn default_laptop_role() -> SpeakerRole {
 
 fn default_one_f64() -> f64 {
     1.0
+}
+
+fn default_overlay_hotkey() -> String {
+    "Ctrl+Shift+.".to_string()
 }
 
 impl Default for AppSettings {
@@ -458,6 +466,8 @@ impl Default for AppSettings {
             laptop_delay_ms: 0.0,
             latency_mode: "balanced".to_string(),
             auto_sync_enabled: true,
+            volume_overlay_enabled: true,
+            volume_overlay_hotkey: default_overlay_hotkey(),
             virtual_master_output: false,
             virtual_master_prev_default_id: String::new(),
             strict_isolation_v1: true,

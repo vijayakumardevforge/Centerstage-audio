@@ -128,6 +128,7 @@ struct BtScanOutcome {
     devices: Vec<BluetoothDeviceEntry>,
     radio_count: usize,
     all_render: Vec<AudioDeviceInfo>,
+    active_devices: Vec<AudioDeviceInfo>,
 }
 
 struct BtEnableOutcome {
@@ -485,7 +486,9 @@ impl DeviceSetupState {
             let (active_devices, _) = list_all_devices();
             let full_devices = merge_with_all_render_endpoints(&active_devices);
             let bt_scan = if scan_bt_radio {
-                Some(scan_windows_bt_radios_with_endpoints(&full_devices, false))
+                let mut sc = scan_windows_bt_radios_with_endpoints(&full_devices, false);
+                sc.active_devices = active_devices.clone();
+                Some(sc)
             } else {
                 None
             };
@@ -1187,8 +1190,11 @@ impl DeviceSetupState {
             self.bt_glow_until = Some(now + Duration::from_millis(650));
         }
 
-        let (fresh_active, _) = list_all_devices();
-        let mut combined = fresh_active;
+        let mut combined = if !outcome.active_devices.is_empty() {
+            outcome.active_devices
+        } else {
+            self.cached_audio_devices.clone()
+        };
         for ep in outcome.all_render {
             if !combined.iter().any(|d| d.id.eq_ignore_ascii_case(&ep.id)) {
                 combined.push(ep);
@@ -4103,8 +4109,11 @@ fn run_windows_bluetooth_scan() -> BtScanOutcome {
 
 fn scan_windows_bt_radios(issue_inquiry: bool) -> BtScanOutcome {
     let _com = ComGuard::enter();
+    let (active_devices, _) = list_all_devices();
     let all_render = list_all_render_endpoints_any_state();
-    scan_windows_bt_radios_with_endpoints(&all_render, issue_inquiry)
+    let mut out = scan_windows_bt_radios_with_endpoints(&all_render, issue_inquiry);
+    out.active_devices = active_devices;
+    out
 }
 
 fn scan_windows_bt_radios_with_endpoints(
@@ -4127,6 +4136,7 @@ fn scan_windows_bt_radios_with_endpoints(
                     devices: Vec::new(),
                     radio_count: 0,
                     all_render: all_render.to_vec(),
+                    active_devices: Vec::new(),
                 }
             } else {
                 BtScanOutcome {
@@ -4135,6 +4145,7 @@ fn scan_windows_bt_radios_with_endpoints(
                     devices: bt_audio,
                     radio_count: 1,
                     all_render: all_render.to_vec(),
+                    active_devices: Vec::new(),
                 }
             };
         };
@@ -4248,6 +4259,7 @@ fn scan_windows_bt_radios_with_endpoints(
                 devices: found,
                 radio_count: radio_count.max(1),
                 all_render: all_render.to_vec(),
+                active_devices: Vec::new(),
             }
         } else {
             BtScanOutcome {
@@ -4260,6 +4272,7 @@ fn scan_windows_bt_radios_with_endpoints(
                 devices: found,
                 radio_count: radio_count.max(1),
                 all_render: all_render.to_vec(),
+                active_devices: Vec::new(),
             }
         }
     }
