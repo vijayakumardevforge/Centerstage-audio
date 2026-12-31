@@ -20,12 +20,14 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
-    IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioClient3, IAudioRenderClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceCollection,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, AudioCategory_Other, AudioClientProperties, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDCLNT_STREAMOPTIONS_RAW, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
+    DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{
@@ -1110,9 +1112,9 @@ pub fn open_low_latency_render_device_res(
         // Path B: Standard shared-mode initialization (first try event-driven if non-BT, then polling)
         let buf_hns: i64 = if is_bt {
             match latency_mode {
-                "ultra" | "low" => 640_000,
-                "smooth" | "safe" => 1_000_000,
-                _ => 800_000,
+                "ultra" | "low" => 750_000,
+                "smooth" | "safe" => 1_400_000,
+                _ => 1_000_000,
             }
         } else {
             match latency_mode {
@@ -1246,12 +1248,23 @@ pub struct OpenedCaptureClient {
     pub device_name: String,
 }
 
-/// Opens the default Windows recording microphone for brief acoustic sync calibration.
-pub fn open_default_mic_capture(en: &IMMDeviceEnumerator) -> Option<OpenedCaptureClient> {
+fn open_capture_from_dev(dev: IMMDevice, flags: u32) -> Option<OpenedCaptureClient> {
     unsafe {
-        let dev = en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
         let device_name = get_friendly_name(&dev);
         let client = dev.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+        // Bypass Windows/OEM mic echo-cancellation (AEC) and noise suppression during acoustic speaker calibration
+        // so laptop speaker tones and chirps are never attenuated -40 dB by the microphone APO.
+        if flags == 0 {
+            if let Ok(c2) = client.cast::<IAudioClient2>() {
+                let props = AudioClientProperties {
+                    cbSize: size_of::<AudioClientProperties>() as u32,
+                    bIsOffload: false.into(),
+                    eCategory: AudioCategory_Other,
+                    Options: AUDCLNT_STREAMOPTIONS_RAW,
+                };
+                let _ = c2.SetClientProperties(&props);
+            }
+        }
         let fmt = client.GetMixFormat().ok()?;
         if fmt.is_null() {
             return None;
@@ -1261,7 +1274,7 @@ pub fn open_default_mic_capture(en: &IMMDeviceEnumerator) -> Option<OpenedCaptur
         let sample_rate = (wf.nSamplesPerSec as i32).max(8000);
         let is_float = is_float_format(fmt);
         let bits_per_sample = wf.wBitsPerSample;
-        let hr = client.Initialize(share_mode_shared(), 0, 250_000, 0, fmt, None);
+        let hr = client.Initialize(share_mode_shared(), flags, 250_000, 0, fmt, None);
         CoTaskMemFree(Some(fmt as *const _));
         if hr.is_err() {
             return None;
@@ -1278,6 +1291,20 @@ pub fn open_default_mic_capture(en: &IMMDeviceEnumerator) -> Option<OpenedCaptur
             device_name,
         })
     }
+}
+
+/// Opens the default Windows recording microphone for brief acoustic sync calibration.
+pub fn open_default_mic_capture(en: &IMMDeviceEnumerator) -> Option<OpenedCaptureClient> {
+    unsafe {
+        let dev = en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
+        open_capture_from_dev(dev, 0)
+    }
+}
+
+#[cfg(test)]
+pub fn open_loopback_capture(en: &IMMDeviceEnumerator, dev_id: &str) -> Option<OpenedCaptureClient> {
+    let dev = get_device_by_id(en, dev_id)?;
+    open_capture_from_dev(dev, stream_flag_loopback())
 }
 
 #[allow(dead_code)]

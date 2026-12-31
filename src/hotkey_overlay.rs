@@ -743,8 +743,46 @@ fn build_hud_snapshot(
             .iter()
             .any(|p| p.role == SpeakerRole::FrontRight);
 
-    let mut rows = Vec::with_capacity(clean_devs.len());
-    for dev in clean_devs {
+    // Show only speakers participating in the user's active/selected setup so unselected default
+    // or idle outputs do not clutter Quick Volume (falling back to all connected only if none match).
+    let selected_devs: Vec<AudioDeviceInfo> = if !tel.active_speakers.is_empty() {
+        clean_devs
+            .iter()
+            .filter(|dev| {
+                tel.active_speakers
+                    .iter()
+                    .any(|a| a.device_id.eq_ignore_ascii_case(&dev.id))
+            })
+            .cloned()
+            .collect()
+    } else if s.device_configured && !s.configured_speakers.is_empty() {
+        clean_devs
+            .iter()
+            .filter(|dev| {
+                s.configured_speakers
+                    .iter()
+                    .any(|p| p.device_id.eq_ignore_ascii_case(&dev.id))
+                    || (s.enable_laptop_speaker && dev.is_laptop_hint && !dev.is_bluetooth)
+            })
+            .cloned()
+            .collect()
+    } else if s.device_configured && !s.enable_laptop_speaker {
+        clean_devs
+            .iter()
+            .filter(|dev| !(dev.is_laptop_hint && !dev.is_bluetooth))
+            .cloned()
+            .collect()
+    } else {
+        clean_devs.clone()
+    };
+    let visible_devs = if selected_devs.is_empty() {
+        clean_devs
+    } else {
+        selected_devs
+    };
+
+    let mut rows = Vec::with_capacity(visible_devs.len());
+    for dev in visible_devs {
         let active_matches: Vec<_> = tel
             .active_speakers
             .iter()
@@ -1940,5 +1978,83 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn hud_snapshot_hides_unselected_default_laptop_speaker() {
+        let mut s = AppSettings::default();
+        s.device_configured = true;
+        s.enable_laptop_speaker = false;
+        s.configured_speakers = vec![
+            crate::models::ConfiguredSpeakerPick {
+                device_id: "bt-1".to_string(),
+                device_name: "Headphones (2- X1)".to_string(),
+                is_bluetooth: true,
+                bt_mac: "11".to_string(),
+                role: SpeakerRole::FrontLeft,
+                output_bus: Default::default(),
+            },
+            crate::models::ConfiguredSpeakerPick {
+                device_id: "bt-2".to_string(),
+                device_name: "Headphones (BT SPEAKER)".to_string(),
+                is_bluetooth: true,
+                bt_mac: "22".to_string(),
+                role: SpeakerRole::Center,
+                output_bus: Default::default(),
+            },
+        ];
+        let devs = vec![
+            AudioDeviceInfo {
+                id: "lap-1".to_string(),
+                name: "Speakers (Realtek(R) Audio)".to_string(),
+                flow: "render".to_string(),
+                is_laptop_hint: true,
+                is_default: true,
+                state_bits: 1,
+                ..Default::default()
+            },
+            AudioDeviceInfo {
+                id: "bt-1".to_string(),
+                name: "Headphones (2- X1)".to_string(),
+                flow: "render".to_string(),
+                is_bluetooth: true,
+                bt_profile: "A2DP Stereo".to_string(),
+                state_bits: 1,
+                ..Default::default()
+            },
+            AudioDeviceInfo {
+                id: "bt-2".to_string(),
+                name: "Headphones (BT SPEAKER)".to_string(),
+                flow: "render".to_string(),
+                is_bluetooth: true,
+                bt_profile: "A2DP Stereo".to_string(),
+                state_bits: 1,
+                ..Default::default()
+            },
+        ];
+        let mut tel = EngineTelemetry::default();
+        tel.active_speakers = vec![
+            crate::models::ActiveSpeakerStatus {
+                device_id: "bt-1".to_string(),
+                device_name: "Headphones (2- X1)".to_string(),
+                role: SpeakerRole::FrontLeft,
+                is_bluetooth: true,
+                ..Default::default()
+            },
+            crate::models::ActiveSpeakerStatus {
+                device_id: "bt-2".to_string(),
+                device_name: "Headphones (BT SPEAKER)".to_string(),
+                role: SpeakerRole::Center,
+                is_bluetooth: true,
+                ..Default::default()
+            },
+        ];
+        let (rows_live, _, _) = build_hud_snapshot(&s, &devs, &tel, false);
+        assert_eq!(rows_live.len(), 2);
+        assert!(!rows_live.iter().any(|r| r.id == "lap-1"));
+
+        let (rows_paused, _, _) = build_hud_snapshot(&s, &devs, &EngineTelemetry::default(), false);
+        assert_eq!(rows_paused.len(), 2);
+        assert!(!rows_paused.iter().any(|r| r.id == "lap-1"));
     }
 }

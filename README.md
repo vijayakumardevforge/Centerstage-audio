@@ -73,20 +73,22 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
   - Visual room layout picker supporting **Auto Detect**, **Combine All (Mono)**, **Stereo (2.0)** (with optional dedicated **Center** channel), **5.1 Surround**, **7.1 Surround**, and **Custom Stage**.
   - Place multiple physical speakers onto the same role or split a 2-channel stereo endpoint onto **Both (L+R)**, **Left Only (L)**, or **Right Only (R)** (`OutputBus`), with live A2DP vs HFP probing and duplicate conflict checks.
 - **Dynamic Connected-Only Mixer, `Channels` Console & Global Quick Volume Overlay (`src/app_ui.rs`, `src/hotkey_overlay.rs`)**
-  - Warm obsidian and brushed champagne-gold studio console with responsive sidebar navigation, circular master volume gauge, dynamic speaker cards, idle/live waveform strip, and live per-output dB meters showing only actively connected speakers.
+  - Warm obsidian and brushed champagne-gold studio console with responsive sidebar navigation, circular master volume gauge, dynamic speaker cards, idle/live waveform strip, and live per-output dB meters showing only actively connected and selected speakers.
   - Dedicated **Channels** tab for controlling per-device Windows hardware volume (`0-100%`), per-device mute, one-click `Set All Windows 100%`, and independent CenterStage channel gain trims.
-  - System-wide **Quick Volume Overlay HUD** (`Ctrl+Shift+.` default, customizable key recorder, typed shortcut box, and `Ctrl+Shift+.` / `Ctrl+Alt+V` / `Alt+Shift+.` / `F9` presets) that pops up over Chrome, YouTube, games, or desktop with Master Volume + Mute All, per-speaker sliders (`Windows %` or `Stage dB` toggle), mouse-wheel fine adjustment, tray launch, and instant Sync status.
+  - System-wide **Quick Volume Overlay HUD** (`Ctrl+Shift+.` default, customizable key recorder, typed shortcut box, and `Ctrl+Shift+.` / `Ctrl+Alt+V` / `Alt+Shift+.` / `F9` presets) that pops up over Chrome, YouTube, games, or desktop with Master Volume + Mute All, per-speaker sliders (`Windows %` or `Stage dB` toggle), mouse-wheel fine adjustment, tray launch, instant Sync status, and automatic hiding of unselected/inactive built-in outputs.
 - **Non-Blocking COM-MTA & Live Center-Fill Engine (`src/audio_router.rs`, `src/core_audio.rs`)**
   - Dedicated background **COM-MTA worker thread** (`CenterStageComWorker`) handles device enumeration, endpoint mute/volume updates, default-device restoration, and engine lifecycle start/stop asynchronously off the Win32 `eframe` UI thread and system tray thread so **Test & Sync**, **Channels**, and **Pause/Resume** stay responsive with zero `Not Responding` freezes.
   - Captures system/browser playback over WASAPI loopback using zero kernel drivers in default mode: automatically picks the **slowest active full-range Bluetooth endpoint** (highest calibrated air offset, e.g. a room BT speaker ahead of faster earbuds) as temporary Windows Default via `IPolicyConfigWin7`, aligns faster wired/BT devices with `FractionalDelayLine`, and restores your original Windows playback device automatically on pause, stop, or exit.
-  - Adaptive ASRC clock-drift tracking (`Ultra-Low`, `Balanced`, `Smooth`), instant bypass when Bluetooth disconnects, and an optional **Virtual Master Output Bridge** mode (auto-detecting a user-installed signed virtual cable such as VB-Audio Virtual Cable when syncing 2-3 independent Bluetooth speakers directly under one virtual master bus).
+  - Deferred multi-endpoint startup (`open_res_deferred` -> `ensure_started` -> `flush_to_equilibrium`) opens wired and multiple Bluetooth A2DP streams together before wiping post-`Start()` A2DP connect buffers to equilibrium (`Smooth` `140 ms`, `Balanced` `100 ms`, `Ultra-Low` `75 ms` BT WASAPI buffers), eliminating delayed `Back Left` / `Subwoofer` start lag.
+  - Adaptive PI ASRC clock-drift tracking (`+/- 260 ppm` integrator / `+/- 350 ppm` total trim), instant bypass when Bluetooth disconnects, clean live surround extraction (`LiveRearExtractor::surround_front_cancel` keeping `Front L/R` out of `Rear L/R` with glitch-free ambient separation), and an optional **Virtual Master Output Bridge** mode (auto-detecting user-installed VB-Audio Virtual Cable `CABLE Input` over multi-channel variants for zero direct leak onto unassigned speakers and independent timing across 2-3 simultaneous Bluetooth receivers).
+  - Contextual `Open Cinema 5.1` shortcut and `5.1 browser sync tip` / `BT-first sync tip` bar whenever browser playback hits a fast wired output ahead of Bluetooth surround/sub speakers.
 - **Adaptive Early-Lock Test & Live BT Delay Fine-Tune (`Test & Sync`)**
   - Scales test duration automatically (`6.0-45.0 s`) based on active channels and Bluetooth devices instead of waiting on a rigid timer.
   - Evaluates microphone-captured chirp bursts incrementally and locks early per Bluetooth device as soon as `>= 3` verified rounds agree within `<= 4.0 ms` total spread (`+/- 2.0 ms`), while fast-bailing after 3 missed rounds on quiet in-ear earbuds with guided hints.
   - Includes isolated per-pad chimes (`FL`, `FC`, `FR`, `SL`, `SR`, `LFE`, `SYNC`), surround orbit sweep, **Sync Clap**, and a live **BT Delay Fine-Tune** (`0.0-420.0 ms` + `-5 / +5 ms`) bar right next to `Sync Clap` for effortless earbud tuning by ear.
 - **Real-Time Studio DSP Pipeline (`src/dsp.rs`)**
   - Dual center extractors (**Fast Center** zero-lookahead and **512-pt Radix-2 STFT** spectral focus), **Dialogue Clarity EQ** (`High-Pass`, `Vocal Presence`, `Low-Pass` with interactive draggable curve), rear surround spatial filtering, soft limiting, and clean peak limiting (`CleanPeakLimiter`).
-  - Dedicated **8th-order Butterworth (`-48 dB/oct`) acoustic-resonance Subwoofer LFE filter** (`strict_sub_only`) delivering tight sub-bass punch while rejecting mids and vocals from woofer speakers.
+  - Dedicated **8th-order Butterworth (`-48 dB/oct`) acoustic-resonance Subwoofer LFE filter** (`strict_sub_only`) with tuned `66 Hz` post-crossover cabinet punch boost (`chest_pk`) and volume-invariant **`SubBassGate`** delivering tight sub-bass punch across all playback volumes while muting vocals and mids on woofer speakers.
 - **Cinema 5.1 / 7.1 Media Player (`src/media_decoder.rs`, `src/video_player.rs`)**
   - Plays multichannel video and audio containers (`.mkv`, `.mp4`, `.mov`, `.avi`, `.ac3`, `.eac3`, `.dts`, `.flac`, `.wav`, `.mp3`, and related FFmpeg-supported formats; native Rust WAV reader for uncompressed PCM/EXTENSIBLE WAV) with `.srt`/`.vtt` subtitles and fullscreen playback.
   - Routing preset cards (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap L <-> R**), expandable 7x8 percentage routing matrix editor, and automatic stem folding for fewer connected speakers.
@@ -112,8 +114,8 @@ CenterStage Audio includes an end-to-end surround verification stage spanning **
 
 ### 2. Subwoofer (LFE) Acoustic-Resonance Stage
 
-- **Strict LFE Role Guard:** With `strict_sub_only` enabled, CenterStage strips conflicting full-range music/dialogue roles from any `(device, bus)` dedicated to **Subwoofer** so a bass speaker or mini subwoofer never replays singing or background guitars.
-- **8th-Order Butterworth (`-48 dB/oct`) LFE Crossover:** Clamps effective crossover cutoff at `<= 105 Hz` in strict mode (`effective_woofer_cutoff_hz`), letting deep `45-70 Hz` physical punch hit strongly while cutting `200 Hz+` low-mids and `350 Hz-3 kHz` vocals into silence.
+- **Strict LFE Role Guard:** With `strict_sub_only` enabled, CenterStage strips conflicting full-range music/dialogue roles from any `(device, bus)` dedicated to **Subwoofer** (and auto-heals stale built-in laptop assignments in `src/settings_store.rs` when `Center` is mapped elsewhere) so a bass speaker or mini subwoofer never replays singing or background guitars.
+- **8th-Order Butterworth (`-48 dB/oct`) LFE Crossover & `SubBassGate`:** Clamps effective crossover cutoff at `<= 105 Hz` in strict mode (`effective_woofer_cutoff_hz`), adds tuned `66 Hz` post-crossover resonance + sub-harmonic punch, and applies volume-invariant `SubBassGate` gating so moderate-volume `45-70 Hz` physical punch hits strongly while `145 Hz+` male chest vocals, `400 Hz` speech, and `1-3 kHz` instruments remain muted.
 
 ### 3. Automated 5.1, Dolby & Subwoofer Regression Suite
 
@@ -123,7 +125,13 @@ CenterStage Audio includes an end-to-end surround verification stage spanning **
 | `test_surround_71_and_stacked_multi_device_per_channel_resolution_and_sync` | Canonical 7.1 `FrontLeft` + `SideLeft` + `RearLeft` + `Subwoofer` mapping, stacked multiple hardware speakers on one channel, and strict `105 Hz` LFE clamping | `src/audio_router.rs` |
 | `test_end_to_end_discrete_40_51_wav_decoding_zero_bleed_and_click_free_fade` | End-to-end 4.0 and 5.1 multichannel WAV decoding through the router matrix with zero cross-channel bleed and click-free fades | `src/audio_router.rs` |
 | `test_strict_subwoofer_pure_bass_resonance_blocks_vocals_and_mids` | Confirms `45 Hz` / `65 Hz` deep boom passes (`> 0.65` RMS) while `200 Hz` (`< 0.015`), `350 Hz` (`< 0.002`), `1 kHz` (`< 0.0005`), and `3 kHz` (`< 0.0002`) stay silent | `src/dsp.rs` |
+| `test_sub_bass_gate_opens_on_moderate_boom_and_blocks_vocals` | Verifies moderate `58 Hz` boom opens `SubBassGate` cleanly (`> 0.85`) while `145 Hz` and `400 Hz` vocals stay `0.0` | `src/dsp.rs` |
+| `test_live_uploaded_media_cues_zero_front_to_rear_bleed` | Ensures `0.0` front-to-rear bleed during live stereo/music `Front L/R` and `Center` cues plus clean discrete `Rear L/R` activation | `src/audio_router.rs` |
+| `test_flush_to_equilibrium_caps_total_queue_on_bt_cushion_excess` | Verifies post-`Start()` A2DP buffer drain keeps multi-Bluetooth hardware queues capped at equilibrium | `src/audio_router.rs` |
+| `test_60min_dolby_51_full_channel_soak_and_sub_punch` | Full 60-minute (360,000-tick) 3-BT ASRC clock-drift + periodic radio-stall soak (`0` underruns) plus `-120 dB` discrete isolation across `FL/FR/FC/SUB/RL/RR` and sub-bass punch validation | `src/audio_router.rs` |
 | `test_real_dolby_mp4_channel_isolation_and_sub_punch` | Optional Dolby 5.1 reference fixture verification (`CENTERSTAGE_DOLBY_TEST_WAV`) validating `Vocal`, `SubSweep`, `FrontL`, `FrontR`, `PureCenter`, `RearL`, and `RearR` cues across both `fast_center` and `stft_center` extractors | `src/audio_router.rs` |
+
+Additional optional live-hardware diagnostics (`#[ignore]`, e.g. `test_live_user_51_dolby_all_5_speakers_and_subwoofer`, `test_live_vbcable_5speaker_bridge`, and `test_live_3bt_silent_sync_and_glitches`) are included for testing connected Bluetooth and wired endpoints directly on physical hardware.
 
 ---
 
@@ -193,17 +201,17 @@ CenterStage Audio compiles into a single self-contained native Windows executabl
 
 | Component | Measured Footprint | Notes |
 | --- | --- | --- |
-| **Executable (`CenterStageAudio.exe`)** | **6.42 MB** (`6,728,192 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, DSP pipeline, and native WAV decoder |
-| **Settings File (`data/settings.json`)** | **~5-6 KB** (`5,969 bytes` typical) | Auto-created locally on first run |
-| **Total Runtime Storage (Live + WAV)** | **~6.4 MB** | Zero mandatory kernel audio driver install |
-| **Live Memory (RAM) on Launch** | **~110 MB** (`109.9 MiB` working set) | `eframe`/`glow` GPU window + audio router |
-| **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **~424 MB** (`423.7 MiB` static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
+| **Executable (`CenterStageAudio.exe`)** | **6.44 MB** (`6,751,232 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, DSP pipeline, and native WAV decoder |
+| **Settings File (`data/settings.json`)** | **~6 KB** (`6,023 bytes` typical) | Auto-created locally on first run |
+| **Total Runtime Storage (Live + WAV)** | **~6.44 MB** | Zero mandatory kernel audio driver install |
+| **Live Memory (RAM) on Launch** | **~63-110 MB** (`63.4 MiB` idle working set) | `eframe`/`glow` GPU window + audio router |
+| **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **423.7 MiB** (`~424 MB` static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
 
 ### Developer Workspace & Build Status
 
-- **Codebase Size:** `39,479` lines across `13` Rust source files (`1.63 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.57 MB` documentation screenshots (`docs/`).
-- **Cargo Build Cache (`target/`):** **~3.16 GB** (`3,239.44 MB`) across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
-- **Verification Status:** `cargo check --all-targets` (`0` warnings), `cargo test` (`87` unit tests passed, `0` failed; `10` live hardware/Dolby fixture tests marked `#[ignore]`), `--smoke-test` (`0` exit code), and Win32 `SendMessageTimeoutW` live responsiveness probes passing across `ProfilePicker`, `Channels`, `Test & Sync`, `Pause/Resume`, and `Quick Volume Overlay`.
+- **Codebase Size:** `38,898` lines across `13` Rust source files (`1.71 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.57 MB` documentation screenshots (`docs/`).
+- **Cargo Build Cache (`target/`):** **~3.35 GiB** (`3,427.91 MiB`) across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
+- **Verification Status:** `cargo check --all-targets --target x86_64-pc-windows-gnu` (`0` warnings), `cargo test --target x86_64-pc-windows-gnu` (`93` tests passed including the 60-minute 3-BT ASRC soak, `0` failed; `14` live hardware fixture tests marked `#[ignore]`), `--smoke-test` (`SMOKE_EXIT=0`), and Win32 `SendMessageTimeoutW` live responsiveness probes passing across `ProfilePicker`, `Channels`, `Test & Sync`, `Pause/Resume`, and `Quick Volume Overlay`.
 
 ---
 

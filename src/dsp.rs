@@ -61,7 +61,7 @@ impl BiquadFilter {
     }
 
     pub fn set_peaking_eq(&mut self, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) {
-        let f = freq_hz.clamp(80.0, sample_rate * 0.42);
+        let f = freq_hz.clamp(35.0, sample_rate * 0.42);
         let amp = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * f / sample_rate;
         let cos_w = w0.cos();
@@ -787,6 +787,7 @@ pub struct SubwooferCrossover {
     slp2: BiquadFilter,
     slp3: BiquadFilter,
     slp4: BiquadFilter,
+    chest_pk: BiquadFilter,
     sub_lp1: BiquadFilter,
     sub_lp2: BiquadFilter,
     harm_hp: BiquadFilter,
@@ -806,6 +807,7 @@ impl Default for SubwooferCrossover {
             slp2: BiquadFilter::default(),
             slp3: BiquadFilter::default(),
             slp4: BiquadFilter::default(),
+            chest_pk: BiquadFilter::default(),
             sub_lp1: BiquadFilter::default(),
             sub_lp2: BiquadFilter::default(),
             harm_hp: BiquadFilter::default(),
@@ -833,12 +835,14 @@ impl SubwooferCrossover {
         self.slp2.set_low_pass(sample_rate, hz, 0.60134489);
         self.slp3.set_low_pass(sample_rate, hz, 0.89997622);
         self.slp4.set_low_pass(sample_rate, hz, 2.56291545);
+        // Tuned 66 Hz cabinet/chest resonance boost strictly post-crossover for crisp "bom bom" impact
+        self.chest_pk.set_peaking_eq(sample_rate, 66.0, 1.35, 3.5);
         // Sub-bass detector strictly < 78 Hz so vocal/guitar/music energy NEVER triggers punch harmonics
         self.sub_lp1.set_low_pass(sample_rate, 78.0, 0.7071);
         self.sub_lp2.set_low_pass(sample_rate, 78.0, 0.7071);
-        self.harm_hp.set_high_pass(sample_rate, 62.0, 0.7071);
-        self.harm_lp.set_low_pass(sample_rate, hz.max(96.0).min(125.0), 0.7071);
-        self.harm_lp2.set_low_pass(sample_rate, hz.max(96.0).min(125.0), 0.7071);
+        self.harm_hp.set_high_pass(sample_rate, 60.0, 0.7071);
+        self.harm_lp.set_low_pass(sample_rate, hz.max(108.0).min(132.0), 0.7071);
+        self.harm_lp2.set_low_pass(sample_rate, hz.max(108.0).min(132.0), 0.7071);
     }
 
     #[allow(dead_code)]
@@ -860,10 +864,11 @@ impl SubwooferCrossover {
             let y1 = self.slp1.process(x);
             let y2 = self.slp2.process(y1);
             let y3 = self.slp3.process(y2);
-            self.slp4.process(y3) * 2.10 // +6.4 dB clean bass makeup into limiter
+            let y4 = self.slp4.process(y3);
+            self.chest_pk.process(y4) * 2.55 // +8.1 dB clean resonant bass makeup into limiter
         } else {
             let l1 = self.lp1.process(x);
-            self.lp2.process(l1)
+            self.lp2.process(l1) * 1.18
         };
         // Resonant 2nd-harmonic "bom bom" chest punch triggered STRICTLY by <78 Hz sub-bass energy
         // (physically 0.0000 during vocals, singing, dialogue, guitars, and hi-hats!)
@@ -871,13 +876,13 @@ impl SubwooferCrossover {
         let sub = self.sub_lp2.process(s1);
         let abs_sub = sub.abs();
         if abs_sub > self.harm_env {
-            self.harm_env += (abs_sub - self.harm_env) * 0.08;
+            self.harm_env += (abs_sub - self.harm_env) * 0.14;
         } else {
-            self.harm_env *= 0.9994;
+            self.harm_env *= 0.9992;
         }
-        let punch_2f = if self.harm_env > 0.015 {
-            let punch_gain = if strict_sub_only { 0.85 } else { 0.62 };
-            let sq = (sub * sub) / (self.harm_env + 0.18);
+        let punch_2f = if self.harm_env > 0.012 {
+            let punch_gain = if strict_sub_only { 1.45 } else { 0.85 };
+            let sq = (sub * sub) / (self.harm_env + 0.035);
             let hp = self.harm_hp.process(sq) * punch_gain;
             let lp = self.harm_lp.process(hp);
             if strict_sub_only {
@@ -901,6 +906,7 @@ impl SubwooferCrossover {
         self.slp2.reset();
         self.slp3.reset();
         self.slp4.reset();
+        self.chest_pk.reset();
         self.sub_lp1.reset();
         self.sub_lp2.reset();
         self.harm_hp.reset();
@@ -914,6 +920,59 @@ impl SubwooferCrossover {
 pub struct LfeFrontFoldFilter {
     lp: BiquadFilter,
     last_sr: f64,
+}
+
+/// Volume-invariant spectral sub-bass gate for strict "bom bom" subwoofer isolation.
+/// Lets genuine low-frequency bass punch open cleanly across all playback volumes while
+/// keeping midrange vocals and speech muted on dedicated subwoofer speakers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubBassGate {
+    sub_env: f32,
+    full_env: f32,
+    gate: f32,
+}
+
+impl SubBassGate {
+    pub fn reset(&mut self) {
+        self.sub_env = 0.0;
+        self.full_env = 0.0;
+        self.gate = 0.0;
+    }
+
+    #[inline]
+    pub fn step(&mut self, sub_sample: f32, full_mono: f32, strict_sub_only: bool) -> f32 {
+        let s_abs = sub_sample.abs();
+        let f_abs = full_mono.abs();
+        let atk = if strict_sub_only { 0.045_f32 } else { 0.10_f32 };
+        let rel = if strict_sub_only { 0.9985_f32 } else { 0.9992_f32 };
+
+        self.sub_env = if s_abs > self.sub_env {
+            self.sub_env + (s_abs - self.sub_env) * atk
+        } else {
+            self.sub_env * rel
+        };
+        self.full_env = if f_abs > self.full_env {
+            self.full_env + (f_abs - self.full_env) * atk
+        } else {
+            self.full_env * rel
+        };
+
+        let (lo_amp, hi_amp, lo_rat, hi_rat) = if strict_sub_only {
+            (0.032_f32, 0.072_f32, 0.36_f32, 0.60_f32)
+        } else {
+            (0.006_f32, 0.016_f32, 0.04_f32, 0.12_f32)
+        };
+        let amp_g = ((self.sub_env - lo_amp) / (hi_amp - lo_amp)).clamp(0.0, 1.0);
+        let rat = self.sub_env / (self.full_env + 1e-4);
+        let rat_g = ((rat - lo_rat) / (hi_rat - lo_rat)).clamp(0.0, 1.0);
+        let tgt = if self.sub_env > 0.32 && rat >= 0.36 { 1.0 } else { amp_g * rat_g };
+        let slew = if tgt > self.gate { 0.12_f32 } else { 0.022_f32 };
+        self.gate += (tgt - self.gate) * slew;
+        if tgt == 0.0 && self.gate < 1e-4 {
+            self.gate = 0.0;
+        }
+        self.gate
+    }
 }
 
 impl Default for LfeFrontFoldFilter {
@@ -1341,5 +1400,38 @@ mod tests {
             prev = y;
         }
         assert!(max_step < 0.15, "Fractional delay transition jump too large: {max_step}");
+    }
+
+    #[test]
+    fn test_sub_bass_gate_opens_on_moderate_boom_and_blocks_vocals() {
+        let mut xo = SubwooferCrossover::default();
+        xo.configure(48000.0, 88.0);
+        let mut gate = SubBassGate::default();
+
+        // 1. Moderate-volume 58 Hz boom (-24 dBFS, 0.04 amp) must open cleanly (>0.85)
+        for i in 0..9600 {
+            let s = 0.04 * ((2.0 * PI * 58.0 * (i as f64) / 48000.0).sin() as f32);
+            let sub = xo.process_mono_mode(s, true);
+            let g = gate.step(sub, s, true);
+            if i > 7000 {
+                assert!(g > 0.85, "Moderate 58 Hz sub boom gated out at i={i}: g={g}");
+            }
+        }
+
+        // 2. Loud 145 Hz male voice chest hum or 400 Hz speech must stay closed (== 0.0)
+        for &vf in &[145.0_f64, 400.0_f64] {
+            xo.reset();
+            gate.reset();
+            let mut max_g = 0.0_f32;
+            for i in 0..9600 {
+                let s = 0.35 * ((2.0 * PI * vf * (i as f64) / 48000.0).sin() as f32);
+                let sub = xo.process_mono_mode(s, true);
+                let g = gate.step(sub, s, true);
+                if i > 2400 {
+                    max_g = max_g.max(g);
+                }
+            }
+            assert_eq!(max_g, 0.0, "{vf} Hz voice leaked past SubBassGate: max_g={max_g}");
+        }
     }
 }

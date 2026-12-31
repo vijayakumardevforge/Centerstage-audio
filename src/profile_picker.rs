@@ -1358,6 +1358,15 @@ pub fn toggle_device_bus_in_role_strict(
             !(same_dev && overlap && p.role != SpeakerRole::Subwoofer)
         });
     }
+    // Never leave FrontLR stacked alongside FrontLeft/FrontRight on the same physical device
+    if matches!(role, SpeakerRole::FrontLeft | SpeakerRole::FrontRight) {
+        picks.retain(|p| !(p.device_id.eq_ignore_ascii_case(&dev.id) && p.role == SpeakerRole::FrontLR));
+    } else if role == SpeakerRole::FrontLR {
+        picks.retain(|p| {
+            !(p.device_id.eq_ignore_ascii_case(&dev.id)
+                && matches!(p.role, SpeakerRole::FrontLeft | SpeakerRole::FrontRight))
+        });
+    }
     // If selecting Both for the same (device, role), replace individual L/R for that SAME role cleanly
     if bus == OutputBus::Both {
         picks.retain(|p| !(p.device_id.eq_ignore_ascii_case(&dev.id) && p.role == role));

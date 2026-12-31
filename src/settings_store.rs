@@ -70,6 +70,18 @@ impl SettingsStore {
                     parsed.multi_bt_default_v2 = true;
                     needs_persist = true;
                 }
+                if parsed.enable_laptop_speaker
+                    && parsed.laptop_speaker_role == crate::models::SpeakerRole::Center
+                    && !parsed.center_device_id.is_empty()
+                    && parsed.configured_speakers.iter().any(|p| {
+                        p.device_id.eq_ignore_ascii_case(&parsed.center_device_id)
+                            && p.role == crate::models::SpeakerRole::Center
+                            && p.is_bluetooth
+                    })
+                {
+                    parsed.enable_laptop_speaker = false;
+                    needs_persist = true;
+                }
                 let norm = normalize_settings(parsed);
                 if needs_persist {
                     Self::write_path(path, &norm);
@@ -222,5 +234,35 @@ mod tests {
         assert!(parsed.virtual_master_prev_default_id.is_empty());
         assert!(parsed.volume_overlay_enabled);
         assert_eq!(parsed.volume_overlay_hotkey, "Ctrl+Shift+.");
+    }
+
+    #[test]
+    fn test_load_heals_stale_enable_laptop_when_bt_assigned_to_center() {
+        let dir = std::env::temp_dir().join("cs_test_heal_bt_center");
+        let _ = fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let bad_json = r#"{
+            "DeviceConfigured": true,
+            "StrictIsolationV1": true,
+            "MultiBtDefaultV2": true,
+            "EnableLaptopSpeaker": true,
+            "LaptopSpeakerRole": "Center",
+            "CenterDeviceId": "bt-center-1",
+            "ConfiguredSpeakers": [
+                {
+                    "DeviceId": "bt-center-1",
+                    "DeviceName": "Headphones (BT SPEAKER)",
+                    "IsBluetooth": true,
+                    "BtMac": "B83BB0979A4A",
+                    "Role": "Center",
+                    "OutputBus": "Both"
+                }
+            ]
+        }"#;
+        fs::write(data_dir.join("settings.json"), bad_json).unwrap();
+        let store = SettingsStore::new(&dir);
+        assert!(!store.get().enable_laptop_speaker);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

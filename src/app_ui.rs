@@ -948,6 +948,10 @@ impl CenterStageApp {
                     TEXT_DIM
                 } else if self.telemetry.feedback_blocked || !self.telemetry.error.is_empty() {
                     STATUS_RED
+                } else if self.telemetry.warning.contains("browser sync")
+                    || self.telemetry.warning.contains("Browser Audio Note")
+                {
+                    ACCENT_AMBER
                 } else {
                     STATUS_SUCCESS
                 };
@@ -1058,6 +1062,21 @@ impl CenterStageApp {
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.telemetry.warning.contains("Cinema 5.1")
+                            && self.active_tab != NavTab::RoutingMedia
+                        {
+                            if pill_chrome_button(
+                                ui,
+                                Some(VectorIcon::Movie),
+                                "Open Cinema 5.1",
+                                false,
+                                ACCENT_CYAN,
+                                "Switch to Cinema 5.1 player for 0 ms synchronized Dolby 5.1 across all speakers",
+                            ) {
+                                let ctx_c = ui.ctx().clone();
+                                self.switch_tab(NavTab::RoutingMedia, &ctx_c);
+                            }
+                        }
                         if !self.settings.virtual_master_output
                             && self.telemetry.virtual_bridge_installed
                             && self.telemetry.warning.contains("Virtual Master")
@@ -6530,26 +6549,25 @@ impl eframe::App for CenterStageApp {
                         .or_else(|| pick_id_for(SpeakerRole::FrontRight))
                         .or_else(|| pick_id_for(SpeakerRole::MonoAll))
                         .unwrap_or_default();
-                    if let Some(cid) = pick_id_for(SpeakerRole::Center) {
-                        self.settings.center_device_id = cid;
-                        self.settings.enable_laptop_speaker = true;
-                        self.settings.laptop_speaker_role = SpeakerRole::Center;
-                    } else if profile == LayoutProfile::CombineAllMono {
-                        self.settings.center_device_id.clear();
-                        self.settings.enable_laptop_speaker = picks.iter().any(|p| !p.is_bluetooth);
-                        self.settings.laptop_speaker_role = SpeakerRole::MonoAll;
-                    } else {
-                        self.settings.center_device_id.clear();
-                        let has_lap = picks.iter().any(|p| {
-                            self.devices.iter().any(|d| d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint)
-                        });
-                        self.settings.enable_laptop_speaker = has_lap;
-                        if let Some(lap_p) = picks.iter().find(|p| {
-                            self.devices.iter().any(|d| d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint)
-                        }) {
-                            self.settings.laptop_speaker_role = lap_p.role;
-                        }
-                    }
+                    self.settings.center_device_id =
+                        pick_id_for(SpeakerRole::Center).unwrap_or_default();
+                    let lap_p = picks.iter().find(|p| {
+                        !p.is_bluetooth
+                            && self.devices.iter().any(|d| {
+                                d.id.eq_ignore_ascii_case(&p.device_id) && d.is_laptop_hint
+                            })
+                    });
+                    self.settings.enable_laptop_speaker = lap_p.is_some();
+                    self.settings.laptop_speaker_role = lap_p.map(|p| p.role).unwrap_or(
+                        if profile == LayoutProfile::CombineAllMono {
+                            SpeakerRole::MonoAll
+                        } else {
+                            SpeakerRole::Center
+                        },
+                    );
+                    self.device_setup.laptop_speaker_enabled =
+                        self.settings.enable_laptop_speaker;
+                    self.device_setup.laptop_speaker_role = self.settings.laptop_speaker_role;
                     // When built-in laptop speakers pair alongside external/BT speakers, ensure a clean loudness balance
                     if picks.len() >= 2 {
                         if let Some(lap_pick) = picks.iter().find(|p| {
