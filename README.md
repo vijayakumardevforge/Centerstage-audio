@@ -12,6 +12,7 @@
   <a href="#user-interface">Screenshots</a> &bull;
   <a href="#key-features">Key Features</a> &bull;
   <a href="#dolby-51-71-and-subwoofer-testing-stage">Surround &amp; Subwoofer Testing</a> &bull;
+  <a href="#latency-and-sync-performance">Latency &amp; Sync</a> &bull;
   <a href="#market-comparison">Market Comparison</a> &bull;
   <a href="#navigation-overview">Navigation</a> &bull;
   <a href="#system-requirements-and-local-footprint">Footprint &amp; Status</a> &bull;
@@ -132,6 +133,24 @@ CenterStage Audio includes an end-to-end surround verification stage spanning **
 | `test_real_dolby_mp4_channel_isolation_and_sub_punch` | Optional Dolby 5.1 reference fixture verification (`CENTERSTAGE_DOLBY_TEST_WAV`) validating `Vocal`, `SubSweep`, `FrontL`, `FrontR`, `PureCenter`, `RearL`, and `RearR` cues across both `fast_center` and `stft_center` extractors | `src/audio_router.rs` |
 
 Additional optional live-hardware diagnostics (`#[ignore]`, e.g. `test_live_user_51_dolby_all_5_speakers_and_subwoofer`, `test_live_vbcable_5speaker_bridge`, and `test_live_3bt_silent_sync_and_glitches`) are included for testing connected Bluetooth and wired endpoints directly on physical hardware.
+
+---
+
+## Latency and Sync Performance
+
+Audio latency in mixed speaker setups has two separate parts: **software routing delay** (controlled by CenterStage) and **Bluetooth wireless air delay** (fixed inside each speaker's Bluetooth radio/DSP firmware). CenterStage synchronizes faster speakers cleanly to slower ones so every speaker hits your ears at the same instant instead of echoing.
+
+| Playback Scenario | Typical End-to-End Delay | Speaker-to-Speaker Sync Spread | How CenterStage Handles It |
+| --- | --- | --- | --- |
+| **Cinema 5.1 Player (`.mkv` / `.mp4` / `.wav`)** | Matched to hardware (`position_sec + av_offset_ms` video clock sync) | **`~2.6-4.7 ms`** mean error (`<= 4.0 ms` Early-Lock) | Syncs video frames & subtitles directly to the audio clock (`av_offset_ms`) while delaying fast wired speakers to match calibrated Bluetooth; discrete `-120 dB` isolation |
+| **Live Mode — Wired / Laptop Speakers Only** | **`~10-20 ms`** (`11.3-15.4 ms` smoke-test queue) | **Sample-clock locked** (`0 ms` wireless air skew) | Low-latency WASAPI loopback + wired outputs (`Smooth` / `Balanced` / `Ultra-Low` buffer presets) with zero Bluetooth air lag |
+| **Live Mode — Wired + 1 Bluetooth Speaker *(No VB-Cable)*** | **`~180-350 ms`** *(set by BT speaker hardware)* | **`<= 4.0 ms`** (`+/- 2.0 ms` once calibrated) | Promotes the slowest full-range Bluetooth speaker to Windows Default temporarily and delays wired/laptop speakers via `FractionalDelayLine`; restores original speaker on Pause/Exit |
+| **Live Mode — 2-3 BT + Wired *(`Virtual Master Bridge` / VB-Cable ON)*** | **`~180-350 ms`** *(matched to slowest BT speaker)* | **`~2.6-4.7 ms`** steady (`0` underruns in 60-min soak) | Captures all Windows audio through `CABLE Input`, buffers BT via `75 ms` / `100 ms` / `140 ms` presets + `+/- 260 ppm` PI ASRC drift lock, and keeps unassigned speakers silent (**0% bleed**) |
+
+### Practical Latency Notes
+- **Why Bluetooth stays around `180-350 ms`:** Standard Windows Bluetooth A2DP speakers and earbuds introduce ~`180-350 ms` of wireless buffer delay inside hardware (for example `294.6-311.9 ms` measured on everyday BT speakers/earbuds). No software can erase physical Bluetooth radio airtime, so **Cinema 5.1** aligns video frames & subtitles (`av_offset_ms`) cleanly while **Live Mode** aligns all physical speakers to the slowest active Bluetooth speaker so there is zero room echo.
+- **One-Time Calibration per Bluetooth Model:** New uncalibrated Bluetooth headphones/speakers differ by model and codec. Running **`Test & Sync`** once (or holding quiet earbuds near the mic / adjusting **`Sync Clap` + `BT Delay Fine-Tune`**) stores the exact per-device offset locally in `data/settings.json`.
+- **Browser 5.1 Without VB-Cable:** If Windows Default is locked onto a fast wired headphone/laptop speaker while Bluetooth Rear/Subwoofer speakers are connected in Live browser playback without VB-Cable, Windows feeds that default wired speaker `~300 ms` ahead of Bluetooth; CenterStage surfaces a contextual **`5.1 browser sync tip`** and **`Open Cinema 5.1`** shortcut so you can switch to synced media playback or enable **Virtual Master Output Bridge** with one click.
 
 ---
 
