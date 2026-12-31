@@ -14,7 +14,7 @@
   <a href="#dolby-51-71-and-subwoofer-testing-stage">Surround &amp; Subwoofer Testing</a> &bull;
   <a href="#market-comparison">Market Comparison</a> &bull;
   <a href="#navigation-overview">Navigation</a> &bull;
-  <a href="#system-requirements-and-local-footprint">Footprint</a> &bull;
+  <a href="#system-requirements-and-local-footprint">Footprint &amp; Status</a> &bull;
   <a href="#building-from-source">Build from Source</a> &bull;
   <a href="#project-structure">Project Structure</a> &bull;
   <a href="#license">License</a>
@@ -52,6 +52,10 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 
 ![CenterStage Audio Channels Console](docs/screenshots/channels.png)
 
+### Global Quick Volume Overlay HUD (`Ctrl+Shift+.`)
+
+![CenterStage Audio Quick Volume Overlay](docs/screenshots/quick-overlay.png)
+
 ### Cinema 5.1 Player and Channel Routing
 
 ![CenterStage Audio Cinema 5.1 and Routing](docs/screenshots/cinema-51.png)
@@ -68,10 +72,12 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
   - First-launch guided stepper (`01 Choose Speakers` -> `02 Adaptive Test & Sync` -> `03 Open Mixer`) plus anytime quick **Instructions** access and **Skip to Dashboard**.
   - Visual room layout picker supporting **Auto Detect**, **Combine All (Mono)**, **Stereo (2.0)** (with optional dedicated **Center** channel), **5.1 Surround**, **7.1 Surround**, and **Custom Stage**.
   - Place multiple physical speakers onto the same role or split a 2-channel stereo endpoint onto **Both (L+R)**, **Left Only (L)**, or **Right Only (R)** (`OutputBus`), with live A2DP vs HFP probing and duplicate conflict checks.
-- **Dynamic Connected-Only Mixer & Dedicated `Channels` Console (`src/app_ui.rs`)**
+- **Dynamic Connected-Only Mixer, `Channels` Console & Global Quick Volume Overlay (`src/app_ui.rs`, `src/hotkey_overlay.rs`)**
   - Warm obsidian and brushed champagne-gold studio console with responsive sidebar navigation, circular master volume gauge, dynamic speaker cards, idle/live waveform strip, and live per-output dB meters showing only actively connected speakers.
   - Dedicated **Channels** tab for controlling per-device Windows hardware volume (`0-100%`), per-device mute, one-click `Set All Windows 100%`, and independent CenterStage channel gain trims.
-- **Live Center-Fill, Slowest-BT Default & Optional Virtual Master Bridge (`src/audio_router.rs`, `src/core_audio.rs`)**
+  - System-wide **Quick Volume Overlay HUD** (`Ctrl+Shift+.` default, customizable key recorder, typed shortcut box, and `Ctrl+Shift+.` / `Ctrl+Alt+V` / `Alt+Shift+.` / `F9` presets) that pops up over Chrome, YouTube, games, or desktop with Master Volume + Mute All, per-speaker sliders (`Windows %` or `Stage dB` toggle), mouse-wheel fine adjustment, tray launch, and instant Sync status.
+- **Non-Blocking COM-MTA & Live Center-Fill Engine (`src/audio_router.rs`, `src/core_audio.rs`)**
+  - Dedicated background **COM-MTA worker thread** (`CenterStageComWorker`) handles device enumeration, endpoint mute/volume updates, default-device restoration, and engine lifecycle start/stop asynchronously off the Win32 `eframe` UI thread and system tray thread so **Test & Sync**, **Channels**, and **Pause/Resume** stay responsive with zero `Not Responding` freezes.
   - Captures system/browser playback over WASAPI loopback using zero kernel drivers in default mode: automatically picks the **slowest active full-range Bluetooth endpoint** (highest calibrated air offset, e.g. a room BT speaker ahead of faster earbuds) as temporary Windows Default via `IPolicyConfigWin7`, aligns faster wired/BT devices with `FractionalDelayLine`, and restores your original Windows playback device automatically on pause, stop, or exit.
   - Adaptive ASRC clock-drift tracking (`Ultra-Low`, `Balanced`, `Smooth`), instant bypass when Bluetooth disconnects, and an optional **Virtual Master Output Bridge** mode (auto-detecting a user-installed signed virtual cable such as VB-Audio Virtual Cable when syncing 2-3 independent Bluetooth speakers directly under one virtual master bus).
 - **Adaptive Early-Lock Test & Live BT Delay Fine-Tune (`Test & Sync`)**
@@ -84,8 +90,8 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 - **Cinema 5.1 / 7.1 Media Player (`src/media_decoder.rs`, `src/video_player.rs`)**
   - Plays multichannel video and audio containers (`.mkv`, `.mp4`, `.mov`, `.avi`, `.ac3`, `.eac3`, `.dts`, `.flac`, `.wav`, `.mp3`, and related FFmpeg-supported formats; native Rust WAV reader for uncompressed PCM/EXTENSIBLE WAV) with `.srt`/`.vtt` subtitles and fullscreen playback.
   - Routing preset cards (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap L <-> R**), expandable 7x8 percentage routing matrix editor, and automatic stem folding for fewer connected speakers.
-- **Native Windows Integration (`src/main.rs`, `src/brand_icon.rs`)**
-  - Single-instance named mutex, Win32 system tray menu (**Open CenterStage Window**, **Mute Output**, **Pause / Resume Engine**, **Exit CenterStage Audio**), embedded multi-size application icon (`assets/centerstage.ico`), `--smoke-test` CLI diagnostic mode, and atomic JSON persistence in `data/settings.json`.
+- **Native Windows Integration (`src/main.rs`, `src/hotkey_overlay.rs`, `src/brand_icon.rs`)**
+  - Single-instance named mutex, Win32 system tray menu (**Open CenterStage Window**, **Quick Volume Overlay**, **Mute Output**, **Pause / Resume Engine**, **Exit CenterStage Audio**), embedded multi-size application icon (`assets/centerstage.ico`), `--smoke-test` CLI diagnostic mode, and atomic JSON persistence in `data/settings.json`.
 
 ---
 
@@ -169,33 +175,35 @@ Most existing Windows audio tools solve **one narrow piece** of the problem (vir
 
 | Shortcut | Context | Action |
 | --- | --- | --- |
+| `Ctrl+Shift+.` *(customizable)* | Global (any app / desktop) | Toggle always-on-top **Quick Volume Overlay** HUD |
 | `Space` | `Cinema 5.1` (media loaded) | Play / Pause loaded video or audio |
 | `Space` | Other screens (no input focused) | Pause / Resume audio engine |
 | `M` | Any screen (no input focused) | Toggle Master Mute |
 | `Left` / `Right` | Media loaded | Seek `-10s` / `+10s` |
 | `F` | Media loaded | Toggle fullscreen video viewport |
-| `Esc` | Fullscreen video | Exit fullscreen |
+| `Esc` | Quick Volume Overlay or Fullscreen video | Dismiss overlay HUD or exit fullscreen |
 
 ---
 
 ## System Requirements and Local Footprint
 
-CenterStage Audio compiles into a single self-contained native Windows binary with minimal storage and memory overhead:
+CenterStage Audio compiles into a single self-contained native Windows executable with low runtime overhead and verified build/test health:
 
 ### End-User Runtime (Running `CenterStageAudio.exe` Only)
 
 | Component | Measured Footprint | Notes |
 | --- | --- | --- |
-| **Executable (`CenterStageAudio.exe`)** | **6.28 MB** (`6,588,416 bytes`) | Includes UI, brand icons, WASAPI audio engine, DSP pipeline, and native WAV decoder |
-| **Settings File (`data/settings.json`)** | **~4.2 KB** | Auto-created locally on first run |
-| **Total Runtime Storage (Live + WAV)** | **~6.3 MB** | Zero mandatory kernel audio driver install |
-| **Live Memory (RAM) on Launch** | **~101 MB** (`100.9 MB` working set) | `eframe`/`glow` GPU window + audio router |
-| **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **~424 MB** (static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
+| **Executable (`CenterStageAudio.exe`)** | **6.42 MB** (`6,728,192 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, DSP pipeline, and native WAV decoder |
+| **Settings File (`data/settings.json`)** | **~5-6 KB** (`5,969 bytes` typical) | Auto-created locally on first run |
+| **Total Runtime Storage (Live + WAV)** | **~6.4 MB** | Zero mandatory kernel audio driver install |
+| **Live Memory (RAM) on Launch** | **~110 MB** (`109.9 MiB` working set) | `eframe`/`glow` GPU window + audio router |
+| **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **~424 MB** (`423.7 MiB` static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
 
-### Developer Workspace (Compiling From Source)
+### Developer Workspace & Build Status
 
-- **Source & Assets (`src/`, `assets/`, `docs/`):** ~**3.7 MB** combined (`1.54 MB` Rust source + `2.16 MB` icons/screenshots).
-- **Cargo Build Cache (`target/`):** ~**2.12 GB** (`2,169.84 MB`) for debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
+- **Codebase Size:** `39,479` lines across `13` Rust source files (`1.63 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.57 MB` documentation screenshots (`docs/`).
+- **Cargo Build Cache (`target/`):** **~3.16 GB** (`3,239.44 MB`) across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
+- **Verification Status:** `cargo check --all-targets` (`0` warnings), `cargo test` (`87` unit tests passed, `0` failed; `10` live hardware/Dolby fixture tests marked `#[ignore]`), `--smoke-test` (`0` exit code), and Win32 `SendMessageTimeoutW` live responsiveness probes passing across `ProfilePicker`, `Channels`, `Test & Sync`, `Pause/Resume`, and `Quick Volume Overlay`.
 
 ---
 
@@ -252,14 +260,16 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 │       ├── profile-picker.png
 │       ├── mixer.png
 │       ├── channels.png
+│       ├── quick-overlay.png
 │       ├── cinema-51.png
 │       └── test-sync.png
 ├── src/
 │   ├── main.rs                 # Entry point, single-instance mutex, --smoke-test, Win32 tray
 │   ├── app_ui.rs               # Studio UI, Channels tab, onboarding, Live meters, EQ & BT fine-tune
+│   ├── hotkey_overlay.rs       # Global Win32 Quick Volume Overlay HUD and custom shortcut manager
 │   ├── profile_picker.rs       # Launch speaker layout picker and per-channel bus placement
 │   ├── device_setup.rs         # Hardware/A2DP discovery wizard and conflict resolution
-│   ├── audio_router.rs         # Real-time WASAPI audio routing, ASRC drift sync & adaptive auto-sync
+│   ├── audio_router.rs         # Real-time WASAPI audio routing, ASRC drift sync & async COM worker
 │   ├── core_audio.rs           # WASAPI enumeration, channel-count inference, BT A2DP/COM helpers
 │   ├── dsp.rs                  # STFT/fast center extraction, Clarity EQ, 8th-order LFE & limiters
 │   ├── media_decoder.rs        # FFmpeg/FFprobe and native WAV multichannel decoder
