@@ -8,6 +8,7 @@ mod device_setup;
 mod dsp;
 mod hotkey_overlay;
 mod media_decoder;
+mod mobile_bridge;
 mod models;
 mod profile_picker;
 mod settings_store;

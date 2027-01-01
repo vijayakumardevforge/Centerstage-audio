@@ -37,6 +37,7 @@ pub enum ProfilePickerAction {
     },
     OpenInstructions,
     OpenDeviceSetup,
+    OpenMobileConnect,
     TestDeviceTone(String, SpeakerRole, OutputBus),
     StopTone,
     ToggleSyncClap(bool),
@@ -66,6 +67,7 @@ pub struct ProfilePickerState {
     pub testing_device_id: String,
     pub sync_clap_playing: bool,
     pub show_stereo_center: bool,
+    pub usb_phone_hint: Option<crate::mobile_bridge::UsbPhoneStatus>,
 }
 
 impl ProfilePickerState {
@@ -94,6 +96,7 @@ impl ProfilePickerState {
             testing_device_id: String::new(),
             sync_clap_playing: false,
             show_stereo_center,
+            usb_phone_hint: None,
         };
         st.prune_unavailable(&avail);
         st
@@ -234,9 +237,30 @@ impl ProfilePickerState {
                                     .color(TEXT_MUTED),
                             );
                         });
+                        let mob_cnt = avail.iter().filter(|d| d.is_mobile).count();
+                        let usb_ready = self
+                            .usb_phone_hint
+                            .as_ref()
+                            .map_or(false, |u| u.is_any_usb_connected());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_pill_btn(ui, Some(VectorIcon::Headphones), "Bluetooth / Scan", ACCENT_CYAN, false) {
                                 action = ProfilePickerAction::OpenDeviceSetup;
+                            }
+                            let (mob_lbl, mob_col, mob_hi) = if mob_cnt > 0 {
+                                (format!("Mobile ({mob_cnt})"), STATUS_GREEN, true)
+                            } else if usb_ready {
+                                ("Mobile (USB)".to_string(), ACCENT_AMBER, true)
+                            } else {
+                                ("Mobile Phone".to_string(), ACCENT_CYAN, false)
+                            };
+                            if icon_pill_btn(
+                                ui,
+                                Some(VectorIcon::Speakers),
+                                &mob_lbl,
+                                mob_col,
+                                mob_hi,
+                            ) {
+                                action = ProfilePickerAction::OpenMobileConnect;
                             }
                             if icon_pill_btn(ui, Some(VectorIcon::Refresh), "Refresh", TEXT_MUTED, false) {
                                 action = ProfilePickerAction::RefreshDevices;
@@ -478,10 +502,25 @@ impl ProfilePickerState {
                         }
                     }
 
+                    let mob_cnt = avail.iter().filter(|d| d.is_mobile).count();
+                    let usb_ready = self
+                        .usb_phone_hint
+                        .as_ref()
+                        .map_or(false, |u| u.is_any_usb_connected());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let total_ch: i32 = avail.iter().map(|d| d.channels.max(1)).sum();
                         if pill_btn(ui, "Bluetooth / Scan", ACCENT_CYAN, false) {
                             action = ProfilePickerAction::OpenDeviceSetup;
+                        }
+                        let (mob_lbl, mob_col, mob_hi) = if mob_cnt > 0 {
+                            (format!("Mobile ({mob_cnt})"), STATUS_GREEN, true)
+                        } else if usb_ready {
+                            ("Mobile (USB)".to_string(), ACCENT_AMBER, true)
+                        } else {
+                            ("Mobile Phone".to_string(), ACCENT_CYAN, false)
+                        };
+                        if pill_btn(ui, &mob_lbl, mob_col, mob_hi) {
+                            action = ProfilePickerAction::OpenMobileConnect;
                         }
                         if pill_btn(ui, "Refresh", TEXT_MUTED, false) {
                             action = ProfilePickerAction::RefreshDevices;
@@ -632,7 +671,13 @@ impl ProfilePickerState {
 
                             ui.add_space(8.0);
 
-                            if avail.is_empty() {
+                            let mob_cnt = avail.iter().filter(|d| d.is_mobile).count();
+                            let usb_ready = self
+                                .usb_phone_hint
+                                .as_ref()
+                                .map_or(false, |u| u.is_any_usb_connected());
+
+                            if avail.is_empty() && !usb_ready {
                                 Frame::none()
                                     .fill(BG_WELL)
                                     .stroke(Stroke::new(1.0_f32, BORDER_LINE))
@@ -697,7 +742,9 @@ impl ProfilePickerState {
                                                 .rounding(Rounding::same(9.0))
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
-                                                        let kind_txt = if dev.is_bluetooth {
+                                                        let kind_txt = if dev.is_mobile {
+                                                            "Mobile Wi-Fi"
+                                                        } else if dev.is_bluetooth {
                                                             "BT A2DP"
                                                         } else if dev.is_laptop_hint {
                                                             "Built-in"
@@ -713,7 +760,9 @@ impl ProfilePickerState {
                                                         } else {
                                                             format!("{}-ch", dev.channels)
                                                         };
-                                                        let kind_col = if dev.is_bluetooth {
+                                                        let kind_col = if dev.is_mobile {
+                                                            STATUS_GREEN
+                                                        } else if dev.is_bluetooth {
                                                             ACCENT_AMBER
                                                         } else {
                                                             ACCENT_CYAN
@@ -842,6 +891,42 @@ impl ProfilePickerState {
                                                     }
                                                 });
                                             ui.add_space(6.0);
+                                        }
+                                        if mob_cnt == 0 && usb_ready {
+                                            if let Some(ref usb) = self.usb_phone_hint {
+                                                Frame::none()
+                                                    .fill(BG_CARD_LOW)
+                                                    .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.75)))
+                                                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                                                    .rounding(Rounding::same(9.0))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.set_max_width((right_w - 138.0).max(110.0));
+                                                                ui.label(
+                                                                    RichText::new("USB Phone Cable Detected")
+                                                                        .size(12.2)
+                                                                        .strong()
+                                                                        .color(ACCENT_AMBER),
+                                                                );
+                                                                ui.add(
+                                                                    Label::new(
+                                                                        RichText::new(&usb.summary)
+                                                                            .size(10.4)
+                                                                            .color(TEXT_MUTED),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            });
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                if pill_btn(ui, "Connect USB", ACCENT_CYAN, true) {
+                                                                    action = ProfilePickerAction::OpenMobileConnect;
+                                                                }
+                                                            });
+                                                        });
+                                                    });
+                                                ui.add_space(6.0);
+                                            }
                                         }
                                         if hfp_only_bt {
                                             ui.add_space(4.0);
@@ -1145,7 +1230,9 @@ pub fn clean_available_speakers(devices: &[AudioDeviceInfo]) -> Vec<AudioDeviceI
         .cloned()
         .collect();
     out.sort_by_key(|d| {
-        if !d.is_bluetooth && !d.is_laptop_hint {
+        if d.is_mobile {
+            (3u8, d.name.to_ascii_lowercase())
+        } else if !d.is_bluetooth && !d.is_laptop_hint {
             (0u8, d.name.to_ascii_lowercase())
         } else if !d.is_bluetooth && d.is_laptop_hint {
             (1u8, d.name.to_ascii_lowercase())
@@ -1433,8 +1520,14 @@ fn format_channel_summary(
     if per_dev.is_empty() {
         "0 active audio devices".to_string()
     } else {
+        let mob_cnt = avail.iter().filter(|d| d.is_mobile).count();
+        let mob_sfx = if mob_cnt > 0 {
+            format!(" · {mob_cnt} Mobile")
+        } else {
+            String::new()
+        };
         format!(
-            "{} device{} · {} audio channels ({})  ·  {} Wired · {} Built-in · {} BT A2DP",
+            "{} device{} · {} audio channels ({})  ·  {} Wired · {} Built-in · {} BT A2DP{mob_sfx}",
             avail.len(),
             if avail.len() == 1 { "" } else { "s" },
             total_ch,
@@ -1483,15 +1576,20 @@ fn role_accent(role: SpeakerRole) -> Color32 {
 }
 
 fn compact_name(name: &str) -> String {
-    if let (Some(a), Some(b)) = (name.find('('), name.rfind(')')) {
+    let trimmed = name.trim();
+    if let (Some(a), Some(b)) = (trimmed.find('('), trimmed.rfind(')')) {
         if b > a + 1 {
-            let inner = name[a + 1..b].trim();
+            let prefix = trimmed[..a].trim();
+            let inner = trimmed[a + 1..b].trim();
+            if inner.eq_ignore_ascii_case("mobile") && !prefix.is_empty() {
+                return trimmed.to_string();
+            }
             if !inner.is_empty() && inner.len() <= 24 {
                 return inner.to_string();
             }
         }
     }
-    name.trim().to_string()
+    trimmed.to_string()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -2129,5 +2227,13 @@ mod tests {
         normalize_device_picks_to_mono(&mut picks, "x1");
         assert_eq!(picks[0].output_bus, OutputBus::Both);
         assert_eq!(picks[1].output_bus, OutputBus::Left);
+    }
+
+    #[test]
+    fn test_compact_name_preserves_mobile_device_identity() {
+        assert_eq!(compact_name("Lg (Mobile)"), "Lg (Mobile)");
+        assert_eq!(compact_name("Moto g84 (Mobile)"), "Moto g84 (Mobile)");
+        assert_eq!(compact_name("Headphones (2- X1)"), "2- X1");
+        assert_eq!(compact_name("Speakers (Realtek(R) Audio)"), "Realtek(R) Audio");
     }
 }

@@ -122,6 +122,15 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
         s.preferred_mode = "live".to_string();
     }
     s.volume_overlay_hotkey = crate::hotkey_overlay::canonicalize_hotkey_or_default(&s.volume_overlay_hotkey);
+    if s.mobile_bridge_port < 1024 {
+        s.mobile_bridge_port = 48250;
+    }
+    s.mobile_bridge_pin = s
+        .mobile_bridge_pin
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
     s.center_focus = clamp(s.center_focus, 0.0, 1.0);
     s.master_volume = clamp(s.master_volume, 0.0, 1.25);
     s.center_gain_db = clamp(s.center_gain_db, -24.0, 18.0);
@@ -147,7 +156,13 @@ pub fn normalize_settings(mut s: AppSettings) -> AppSettings {
         if k.trim().is_empty() || !v.is_finite() {
             return false;
         }
-        *v = clamp(*v, 0.0, 450.0);
+        *v = if k.starts_with("mobile_trim::") {
+            clamp(*v, -250.0, 250.0)
+        } else if k.starts_with("mobile") {
+            clamp(*v, 0.0, 550.0)
+        } else {
+            clamp(*v, 0.0, 450.0)
+        };
         true
     });
     s.preferred_speaker_count = s.preferred_speaker_count.min(16);
@@ -232,6 +247,8 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(r#"{"DeviceConfigured": true}"#).unwrap();
         assert!(!parsed.virtual_master_output);
         assert!(parsed.virtual_master_prev_default_id.is_empty());
+        assert!(!parsed.mobile_bridge_enabled);
+        assert_eq!(parsed.mobile_bridge_port, 48250);
         assert!(parsed.volume_overlay_enabled);
         assert_eq!(parsed.volume_overlay_hotkey, "Ctrl+Shift+.");
     }
@@ -264,5 +281,70 @@ mod tests {
         let store = SettingsStore::new(&dir);
         assert!(!store.get().enable_laptop_speaker);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_preserves_signed_mobile_trim_and_clamps_wireless_offsets() {
+        let mut s = AppSettings::default();
+        s.calibrated_device_offsets_ms
+            .insert("mobile_trim::mobile:p_lg".to_string(), -120.0);
+        s.calibrated_device_offsets_ms
+            .insert("mobile_trim::mobile:p_moto".to_string(), 85.5);
+        s.calibrated_device_offsets_ms
+            .insert("mobile_trim::mobile:p_over".to_string(), 999.0);
+        s.calibrated_device_offsets_ms
+            .insert("mobile_trim::mobile:p_under".to_string(), -999.0);
+        s.calibrated_device_offsets_ms
+            .insert("mobile_hw::mobile:p_lg".to_string(), 410.0);
+        s.calibrated_device_offsets_ms
+            .insert("mobile:p_over".to_string(), 900.0);
+        s.calibrated_device_offsets_ms
+            .insert("bt-x1".to_string(), 311.2);
+        s.calibrated_device_offsets_ms
+            .insert("bt-over".to_string(), 700.0);
+
+        let norm = normalize_settings(s);
+        assert_eq!(
+            norm.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_lg")
+                .copied(),
+            Some(-120.0)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_moto")
+                .copied(),
+            Some(85.5)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_over")
+                .copied(),
+            Some(250.0)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_under")
+                .copied(),
+            Some(-250.0)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms
+                .get("mobile_hw::mobile:p_lg")
+                .copied(),
+            Some(410.0)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms.get("mobile:p_over").copied(),
+            Some(550.0)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms.get("bt-x1").copied(),
+            Some(311.2)
+        );
+        assert_eq!(
+            norm.calibrated_device_offsets_ms.get("bt-over").copied(),
+            Some(450.0)
+        );
     }
 }

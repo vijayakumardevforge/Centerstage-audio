@@ -590,6 +590,7 @@ struct HudDeviceRow {
     name: String,
     subtitle: String,
     is_bluetooth: bool,
+    is_mobile: bool,
     win_pct: i32,
     win_muted: bool,
     stage_db: f64,
@@ -634,6 +635,7 @@ struct HudState {
     scale: f32,
     width_px: i32,
     height_px: i32,
+    work_h_dp: i32,
 }
 
 impl Default for HudState {
@@ -652,6 +654,7 @@ impl Default for HudState {
             scale: 1.0,
             width_px: 388,
             height_px: 260,
+            work_h_dp: 900,
         }
     }
 }
@@ -808,7 +811,9 @@ fn build_hud_snapshot(
         } else {
             role.short_label().to_string()
         };
-        let kind = if dev.is_bluetooth {
+        let kind = if dev.is_mobile {
+            "Mobile Wi-Fi"
+        } else if dev.is_bluetooth {
             "Bluetooth"
         } else if dev.is_laptop_hint {
             "Built-in"
@@ -834,6 +839,7 @@ fn build_hud_snapshot(
             name: dev.name.clone(),
             subtitle,
             is_bluetooth: dev.is_bluetooth,
+            is_mobile: dev.is_mobile,
             win_pct: dev.win_volume_pct.clamp(0, 100),
             win_muted: dev.win_muted,
             stage_db,
@@ -857,6 +863,41 @@ fn build_hud_snapshot(
     (rows, hotkey_label, status_line)
 }
 
+/// Computes `(visible_rows, row_h_dp, window_h_dp)` dynamically so 6+ devices (including Mobile)
+/// always appear in Quick Volume without clipping off-screen.
+fn compute_hud_layout_dp(total_rows: usize, work_h_dp: i32) -> (usize, i32, i32) {
+    let row_h_dp: i32 = if total_rows >= 6 {
+        54
+    } else if total_rows >= 4 {
+        62
+    } else {
+        68
+    };
+    let chrome_dp = 46 + 64 + 12 + 42 + 12;
+    let avail_list_dp = (work_h_dp - 28 - chrome_dp).max(5 * (row_h_dp + 8));
+    let max_fit = (avail_list_dp / (row_h_dp + 8)).clamp(5, 10) as usize;
+    let visible_rows = total_rows.max(1).min(max_fit);
+    let h_dp = chrome_dp + (visible_rows as i32) * (row_h_dp + 8);
+    (visible_rows, row_h_dp, h_dp)
+}
+
+unsafe fn current_work_area_and_dp_height(scale: f32) -> (RECT, i32) {
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    };
+    let _ = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut RECT as *mut _),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    let work_h_dp = (((work.bottom - work.top).max(480) as f32) / scale.max(1.0)).round() as i32;
+    (work, work_h_dp)
+}
+
 unsafe fn refresh_hud_state(ctrl: &OverlayController, hwnd: HWND, full_device_scan: bool) {
     if full_device_scan {
         ctrl.router.refresh_devices_async();
@@ -866,16 +907,16 @@ unsafe fn refresh_hud_state(ctrl: &OverlayController, hwnd: HWND, full_device_sc
     let tel = ctrl.router.get_telemetry();
     let master_mute = ctrl.router.master_mute();
     let scale = dpi_scale_for_window(hwnd);
+    let (work, work_h_dp) = current_work_area_and_dp_height(scale);
 
     let (rows, hotkey_label, status_line) = build_hud_snapshot(&s, &devs, &tel, master_mute);
-    let visible_rows = rows.len().max(1).min(5);
-    let row_h_dp: i32 = if rows.len() >= 4 { 62 } else { 68 };
-    let h_dp = 46 + 64 + 12 + (visible_rows as i32) * (row_h_dp + 8) + 42 + 12;
+    let (_, _, h_dp) = compute_hud_layout_dp(rows.len(), work_h_dp);
     let w_px = (392.0 * scale).round() as i32;
     let h_px = (h_dp as f32 * scale).round() as i32;
 
-    HUD_STATE.with(|st_cell| {
+    let size_changed = HUD_STATE.with(|st_cell| {
         let mut st = st_cell.borrow_mut();
+        let prev_h = st.height_px;
         st.master_volume = s.master_volume.clamp(0.0, 1.0);
         st.master_mute = master_mute;
         st.hotkey_label = hotkey_label;
@@ -896,7 +937,24 @@ unsafe fn refresh_hud_state(ctrl: &OverlayController, hwnd: HWND, full_device_sc
         st.scale = scale;
         st.width_px = w_px;
         st.height_px = h_px;
+        st.work_h_dp = work_h_dp;
+        prev_h != h_px
     });
+
+    if size_changed && IsWindowVisible(hwnd).as_bool() {
+        let margin = (14.0 * scale).round() as i32;
+        let x = (work.right - w_px - margin).max(work.left + margin);
+        let y = (work.bottom - h_px - margin).max(work.top + margin);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w_px,
+            h_px,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+    }
 }
 
 unsafe fn show_hud_window(ctrl: &OverlayController, hwnd: HWND) {
@@ -1320,8 +1378,8 @@ unsafe fn paint_hud(hwnd: HWND) {
         cur_y += master_h + px(10, sc);
 
         // 3. Connected Device Rows
-        let max_show = st.devices.len().min(5);
-        let row_h_dp = if st.devices.len() >= 4 { 62 } else { 68 };
+        let (max_fit_rows, row_h_dp, _) = compute_hud_layout_dp(st.devices.len(), st.work_h_dp);
+        let max_show = st.devices.len().min(max_fit_rows);
         let row_h = px(row_h_dp, sc);
         let row_gap = px(8, sc);
 
@@ -1346,10 +1404,17 @@ unsafe fn paint_hud(hwnd: HWND) {
                 let d_name = st.devices[idx].name.clone();
                 let d_sub = st.devices[idx].subtitle.clone();
                 let d_bt = st.devices[idx].is_bluetooth;
+                let d_mob = st.devices[idx].is_mobile;
                 let d_win_pct = st.devices[idx].win_pct;
                 let d_win_muted = st.devices[idx].win_muted;
                 let d_stage_db = st.devices[idx].stage_db;
-                let acc = if d_bt { COL_AMBER } else { COL_GOLD };
+                let acc = if d_mob {
+                    COL_GREEN
+                } else if d_bt {
+                    COL_AMBER
+                } else {
+                    COL_GOLD
+                };
 
                 let r_rc = RECT {
                     left: pad,
@@ -1367,7 +1432,7 @@ unsafe fn paint_hud(hwnd: HWND) {
                 draw_circle(
                     mem_dc,
                     r_rc.left + px(14, sc),
-                    r_rc.top + px(17, sc),
+                    r_rc.top + px(15, sc),
                     px(3, sc).max(3),
                     dot_col,
                     dot_col,
@@ -1376,9 +1441,9 @@ unsafe fn paint_hud(hwnd: HWND) {
                 let d_mute_w = px(52, sc);
                 let d_mute_rc = RECT {
                     left: r_rc.right - px(10, sc) - d_mute_w,
-                    top: r_rc.top + px(8, sc),
+                    top: r_rc.top + px(6, sc),
                     right: r_rc.right - px(10, sc),
-                    bottom: r_rc.top + px(28, sc),
+                    bottom: r_rc.top + px(25, sc),
                 };
                 let dm_hov = st.hover_idx == Some(st.hits.len());
                 draw_round_box(
@@ -1454,9 +1519,9 @@ unsafe fn paint_hud(hwnd: HWND) {
                 };
                 let track = RECT {
                     left: r_rc.left + px(12, sc),
-                    top: r_rc.top + row_h - px(25, sc),
+                    top: r_rc.top + row_h - px(21, sc),
                     right: r_rc.right - px(12, sc),
-                    bottom: r_rc.top + row_h - px(5, sc),
+                    bottom: r_rc.top + row_h - px(4, sc),
                 };
                 paint_slider(mem_dc, track, ratio, acc, d_win_muted, sc);
                 st.hits.push(HudHitRect {
@@ -2056,5 +2121,40 @@ mod tests {
         let (rows_paused, _, _) = build_hud_snapshot(&s, &devs, &EngineTelemetry::default(), false);
         assert_eq!(rows_paused.len(), 2);
         assert!(!rows_paused.iter().any(|r| r.id == "lap-1"));
+    }
+
+    #[test]
+    fn hud_snapshot_and_layout_show_six_devices_including_mobile() {
+        let mut s = AppSettings::default();
+        s.device_configured = true;
+        s.enable_laptop_speaker = true;
+        let devs = vec![
+            AudioDeviceInfo { id: "hdmi".into(), name: "2 - SMART TV".into(), flow: "render".into(), state_bits: 1, ..Default::default() },
+            AudioDeviceInfo { id: "hp".into(), name: "Headphones (Realtek)".into(), flow: "render".into(), state_bits: 1, ..Default::default() },
+            AudioDeviceInfo { id: "lap".into(), name: "Speakers (Realtek)".into(), flow: "render".into(), is_laptop_hint: true, state_bits: 1, ..Default::default() },
+            AudioDeviceInfo { id: "bt1".into(), name: "Headphones (2- X1)".into(), flow: "render".into(), is_bluetooth: true, bt_profile: "A2DP Stereo".into(), state_bits: 1, ..Default::default() },
+            AudioDeviceInfo { id: "bt2".into(), name: "Headphones (X1)".into(), flow: "render".into(), is_bluetooth: true, bt_profile: "A2DP Stereo".into(), state_bits: 1, ..Default::default() },
+            AudioDeviceInfo { id: "mobile:lg1".into(), name: "Lg (Mobile)".into(), flow: "render".into(), is_mobile: true, state_bits: 1, win_volume_pct: 40, ..Default::default() },
+        ];
+        let mut tel = EngineTelemetry::default();
+        tel.active_speakers = devs
+            .iter()
+            .map(|d| crate::models::ActiveSpeakerStatus {
+                device_id: d.id.clone(),
+                device_name: d.name.clone(),
+                is_bluetooth: d.is_bluetooth,
+                ..Default::default()
+            })
+            .collect();
+        let (rows, _, _) = build_hud_snapshot(&s, &devs, &tel, false);
+        assert_eq!(rows.len(), 6);
+        let mob = rows.iter().find(|r| r.id == "mobile:lg1").expect("Mobile row must appear in HUD");
+        assert!(mob.is_mobile);
+        assert!(mob.subtitle.contains("Mobile Wi-Fi"));
+
+        let (vis_6, rh_6, h_6) = compute_hud_layout_dp(rows.len(), 720);
+        assert_eq!(vis_6, 6);
+        assert_eq!(rh_6, 54);
+        assert!(h_6 <= 720 - 28);
     }
 }

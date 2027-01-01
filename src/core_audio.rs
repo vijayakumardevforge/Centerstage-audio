@@ -428,6 +428,7 @@ fn describe_device(dev: &IMMDevice, flow_name: &str, default_id: &str) -> Option
             is_external_hint: is_ext,
             is_laptop_hint: is_lap,
             is_bluetooth: is_bt,
+            is_mobile: false,
             win_volume_pct: 100,
             win_muted: false,
             state_bits,

@@ -173,6 +173,10 @@ impl OutputBus {
     }
 }
 
+pub fn is_mobile_device_id(id: &str) -> bool {
+    id.trim().to_ascii_lowercase().starts_with("mobile:")
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ConfiguredSpeakerPick {
@@ -183,6 +187,12 @@ pub struct ConfiguredSpeakerPick {
     pub role: SpeakerRole,
     #[serde(default)]
     pub output_bus: OutputBus,
+}
+
+impl ConfiguredSpeakerPick {
+    pub fn is_mobile_dev(&self) -> bool {
+        is_mobile_device_id(&self.device_id)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -370,6 +380,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub virtual_master_prev_default_id: String,
     #[serde(default = "default_false")]
+    pub mobile_bridge_enabled: bool,
+    #[serde(default = "default_mobile_port")]
+    pub mobile_bridge_port: u16,
+    #[serde(default)]
+    pub mobile_bridge_pin: String,
+    #[serde(default = "default_false")]
     pub strict_isolation_v1: bool,
     #[serde(default = "default_false")]
     pub test_calibration_locked: bool,
@@ -401,6 +417,10 @@ fn default_one_f64() -> f64 {
 
 fn default_overlay_hotkey() -> String {
     "Ctrl+Shift+.".to_string()
+}
+
+fn default_mobile_port() -> u16 {
+    48250
 }
 
 impl Default for AppSettings {
@@ -470,6 +490,9 @@ impl Default for AppSettings {
             volume_overlay_hotkey: default_overlay_hotkey(),
             virtual_master_output: false,
             virtual_master_prev_default_id: String::new(),
+            mobile_bridge_enabled: false,
+            mobile_bridge_port: 48250,
+            mobile_bridge_pin: String::new(),
             strict_isolation_v1: true,
             test_calibration_locked: false,
             test_calibrated_summary: String::new(),
@@ -508,6 +531,8 @@ pub struct AudioDeviceInfo {
     pub is_external_hint: bool,
     pub is_laptop_hint: bool,
     pub is_bluetooth: bool,
+    #[serde(default)]
+    pub is_mobile: bool,
     pub win_volume_pct: i32,
     pub win_muted: bool,
     pub state_bits: u32,

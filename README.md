@@ -5,12 +5,13 @@
 <h1 align="center">CenterStage Audio</h1>
 
 <p align="center">
-  A 100% native <strong>Rust</strong> desktop audio console for Windows that combines built-in laptop speakers, wired stereo speakers, subwoofers, Bluetooth speakers, and wireless earbuds into a synchronized multi-channel soundstage with zero custom audio driver installation required by default.
+  A 100% native <strong>Rust</strong> desktop audio console for Windows that combines built-in laptop speakers, wired stereo speakers, subwoofers, Bluetooth speakers, wireless earbuds, and <em>(Testing Stage)</em> Wi-Fi/USB mobile device speakers into a synchronized multi-channel soundstage with zero custom audio driver installation required by default.
 </p>
 
 <p align="center">
   <a href="#user-interface">Screenshots</a> &bull;
   <a href="#key-features">Key Features</a> &bull;
+  <a href="#mobile-device-speakers-testing-stage">Mobile Channel (Testing Stage)</a> &bull;
   <a href="#dolby-51-71-and-subwoofer-testing-stage">Surround &amp; Subwoofer Testing</a> &bull;
   <a href="#latency-and-sync-performance">Latency &amp; Sync</a> &bull;
   <a href="#market-comparison">Market Comparison</a> &bull;
@@ -29,7 +30,7 @@
 
 ## Overview
 
-**CenterStage Audio** turns everyday mixed speakers into a cohesive room soundstage: dedicate your laptop's built-in speakers to crisp **Center** dialogue while wide **Front L/R** effects play over external wired speakers, extend surround width with **Bluetooth Rear L/R** speakers or **wireless earbuds**, and isolate deep physical bass onto an acoustic-resonance **Subwoofer (LFE)** output — or lock every speaker together in synchronized **Combine All (Mono)** mode.
+**CenterStage Audio** turns everyday mixed speakers into a cohesive room soundstage: dedicate your laptop's built-in speakers to crisp **Center** dialogue while wide **Front L/R** effects play over external wired speakers, extend surround width with **Bluetooth Rear L/R** speakers or **wireless earbuds**, optionally pair phones via Wi-Fi or USB ***(Testing Stage)***, and isolate deep physical bass onto an acoustic-resonance **Subwoofer (LFE)** output — or lock every speaker together in synchronized **Combine All (Mono)** mode.
 
 Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`) and Win32 WASAPI/COM APIs, CenterStage Audio runs without Electron, Chromium, C#, or mandatory kernel virtual audio drivers.
 
@@ -44,6 +45,10 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 ### Speaker Setup Profile Picker
 
 ![CenterStage Audio Speaker Setup Profile Picker](docs/screenshots/profile-picker.png)
+
+### Connect Mobile Speaker Modal (Wi-Fi / USB · Testing Stage)
+
+![CenterStage Audio Connect Mobile Speaker Modal](docs/screenshots/mobile-connect.png)
 
 ### Studio Mixer Console
 
@@ -93,8 +98,23 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 - **Cinema 5.1 / 7.1 Media Player (`src/media_decoder.rs`, `src/video_player.rs`)**
   - Plays multichannel video and audio containers (`.mkv`, `.mp4`, `.mov`, `.avi`, `.ac3`, `.eac3`, `.dts`, `.flac`, `.wav`, `.mp3`, and related FFmpeg-supported formats; native Rust WAV reader for uncompressed PCM/EXTENSIBLE WAV) with `.srt`/`.vtt` subtitles and fullscreen playback.
   - Routing preset cards (**Strict 5.1 Split**, **Mirror All**, **Front L/R Only**, **Swap L <-> R**), expandable 7x8 percentage routing matrix editor, and automatic stem folding for fewer connected speakers.
+- **Mobile Device Speakers via Wi-Fi QR / USB ADB *(Testing Stage)* (`src/mobile_bridge.rs`)**
+  - Built-in local HTTP + RFC-6455 WebSocket `CSM1` binary PCM server (`10 ms` stereo 48 kHz frames) with QR pairing, LAN endpoint discovery, optional `adb reverse` / `Open on USB Phone`, and one-click Windows Firewall rule helper — no companion mobile app install needed.
+  - Dual mobile playback engine: `AudioWorklet` circular ring buffer (`CSRing`) on secure USB `127.0.0.1`/HTTPS links and adaptive `AudioBufferSourceNode` scheduling with `smoothNow()` clock-quantum tracking (`obsQuantum`) + `20 ms` node coalescing on HTTP Wi-Fi.
 - **Native Windows Integration (`src/main.rs`, `src/hotkey_overlay.rs`, `src/brand_icon.rs`)**
   - Single-instance named mutex, Win32 system tray menu (**Open CenterStage Window**, **Quick Volume Overlay**, **Mute Output**, **Pause / Resume Engine**, **Exit CenterStage Audio**), embedded multi-size application icon (`assets/centerstage.ico`), `--smoke-test` CLI diagnostic mode, and atomic JSON persistence in `data/settings.json`.
+
+---
+
+## Mobile Device Speakers (Testing Stage)
+
+> [!NOTE]
+> **Status: Testing Stage (Beta):** Multi-device mobile channel streaming (combining Android/iPhone speakers over Wi-Fi or USB ADB alongside wired and Bluetooth speakers) is functional and actively verified in unit tests, while cross-device Android Chrome / OEM audio HAL behavior across diverse phone models remains in active testing.
+
+- **Zero-App QR Pairing & Multi-Phone Roles:** Open the **Mobile** modal from the top bar, scan the QR code in Chrome (Android) or Safari (iOS), enter the 4-digit PIN, and assign any phone to **Front**, **Side**, **Rear**, **Center**, or **Mono All** right alongside Windows wired and Bluetooth endpoints.
+- **Live Volume & Lock-Screen Media Anchor:** Control each phone's volume cleanly from `Channels`, the `Quick Volume Overlay` (`Ctrl+Shift+.`), or the phone slider itself without interrupting or restarting the audio router, with a background OS MediaSession / WakeLock keepalive for screen-off Wi-Fi playback.
+- **USB Debugging (`adb reverse`) & Wi-Fi Resilience:** Supports one-click `USB ADB Reverse` + `Open on USB Phone` for low-latency USB `AudioWorklet` playback (`45 ms` buffer preset), or LAN Wi-Fi (`75 ms` Balanced / `105 ms` High-Jitter presets) with priority `MobileTxQueue` packet capping (`<= 40 ms` backlog), outlier-filtered buffer/RTT smoothing (`250 ms` pings), unclamped Android `outputLatency` tracking (`5-450 ms`), per-round Phase 2 calibration (`mobile_hw::`), and zero-restart live **Ear Sync Trim** (`-250..+250 ms`, `Later` / `Earlier`).
+- **Tips During Testing:** Keep paired phone volumes at `>= 30-40%` during **Adaptive Test & Sync** calibration, refresh open mobile browser tabs after updating `CenterStageAudio.exe`, and use **Ear Sync Trim** if a phone sits slightly ahead or behind in your room.
 
 ---
 
@@ -146,6 +166,7 @@ Audio latency in mixed speaker setups has two separate parts: **software routing
 | **Live Mode — Wired / Laptop Speakers Only** | **`~10-20 ms`** (`11.3-15.4 ms` smoke-test queue) | **Sample-clock locked** (`0 ms` wireless air skew) | Low-latency WASAPI loopback + wired outputs (`Smooth` / `Balanced` / `Ultra-Low` buffer presets) with zero Bluetooth air lag |
 | **Live Mode — Wired + 1 Bluetooth Speaker *(No VB-Cable)*** | **`~180-350 ms`** *(set by BT speaker hardware)* | **`<= 4.0 ms`** (`+/- 2.0 ms` once calibrated) | Promotes the slowest full-range Bluetooth speaker to Windows Default temporarily and delays wired/laptop speakers via `FractionalDelayLine`; restores original speaker on Pause/Exit |
 | **Live Mode — 2-3 BT + Wired *(`Virtual Master Bridge` / VB-Cable ON)*** | **`~180-350 ms`** *(matched to slowest BT speaker)* | **`~2.6-4.7 ms`** steady (`0` underruns in 60-min soak) | Captures all Windows audio through `CABLE Input`, buffers BT via `75 ms` / `100 ms` / `140 ms` presets + `+/- 260 ppm` PI ASRC drift lock, and keeps unassigned speakers silent (**0% bleed**) |
+| **Live Mode — Mobile Wi-Fi / USB Speakers *(Testing Stage)*** | **`~180-350 ms`** *(with BT)* / **`~140-290 ms`** *(Android HAL + `45/75/105 ms` buffer)* | **`<= 5 ms`** nominal; **live `-250..+250 ms` Ear Trim** | Measures phone `outputLatency` + smoothed Wi-Fi queue (`250 ms` pings, outlier rejection, per-round calibration) and adjusts PC delay or live **Ear Sync Trim** without audio restarts |
 
 ### Practical Latency Notes
 - **Why Bluetooth stays around `180-350 ms`:** Standard Windows Bluetooth A2DP speakers and earbuds introduce ~`180-350 ms` of wireless buffer delay inside hardware (for example `294.6-311.9 ms` measured on everyday BT speakers/earbuds). No software can erase physical Bluetooth radio airtime, so **Cinema 5.1** aligns video frames & subtitles (`av_offset_ms`) cleanly while **Live Mode** aligns all physical speakers to the slowest active Bluetooth speaker so there is zero room echo.
@@ -170,6 +191,7 @@ Most existing Windows audio tools solve **one narrow piece** of the problem (vir
 | **8th-order strict Subwoofer LFE DSP** | **Yes (`-48 dB/oct` Butterworth LFE)** | Basic EQ / crossover filters | No | No | Manual biquad scripting | Headphone/AVR profile only | No | No |
 | **5.1 / 7.1 room layout & L/R split** | **Yes (2.0 / 5.1 / 7.1 / Custom + Matrix)** | Bus matrix (A1-A5, manual) | No | No | Channel copy scripting | Virtual 7.1 to single device | Stereo clone only | Stereo network sync only |
 | **Built-in 5.1 Video & Subtitle Player** | **Yes (discrete multichannel + `.srt`/`.vtt`)** | No | No | No | No | No | No | Audio player / mirror only |
+| **Phone Speakers over Wi-Fi / USB** | **Yes *(Browser QR + ADB · Testing Stage)*** | Separate VBAN app | No | No | No | No | No | **Yes** *(dedicated mobile app)* |
 | **Tech stack & resource footprint** | **100% Native Rust (`eframe`/`glow`)** | Native C/C++ + kernel driver | Native C/C++ driver + scripts | Windows OS built-in | Native C++ APO | Electron / WebView / OEM suites | Desktop / UWP wrappers | Java / Mobile-PC runtime |
 
 ### Why CenterStage Audio Stands Out
@@ -220,17 +242,17 @@ CenterStage Audio compiles into a single self-contained native Windows executabl
 
 | Component | Measured Footprint | Notes |
 | --- | --- | --- |
-| **Executable (`CenterStageAudio.exe`)** | **6.44 MB** (`6,751,232 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, DSP pipeline, and native WAV decoder |
+| **Executable (`CenterStageAudio.exe`)** | **6.79 MB** (`7,118,336 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, HTTP/WS mobile bridge *(Testing Stage)*, DSP pipeline, and native WAV decoder |
 | **Settings File (`data/settings.json`)** | **~6 KB** (`6,023 bytes` typical) | Auto-created locally on first run |
-| **Total Runtime Storage (Live + WAV)** | **~6.44 MB** | Zero mandatory kernel audio driver install |
+| **Total Runtime Storage (Live + WAV)** | **~6.79 MB** | Zero mandatory kernel audio driver install |
 | **Live Memory (RAM) on Launch** | **~63-110 MB** (`63.4 MiB` idle working set) | `eframe`/`glow` GPU window + audio router |
 | **Optional FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)** | **423.7 MiB** (`~424 MB` static full build) | Required only for compressed video/surround formats in **Cinema 5.1**; not needed for Live mode or `.wav` |
 
 ### Developer Workspace & Build Status
 
-- **Codebase Size:** `38,898` lines across `13` Rust source files (`1.71 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.57 MB` documentation screenshots (`docs/`).
-- **Cargo Build Cache (`target/`):** **~3.35 GiB** (`3,427.91 MiB`) across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
-- **Verification Status:** `cargo check --all-targets --target x86_64-pc-windows-gnu` (`0` warnings), `cargo test --target x86_64-pc-windows-gnu` (`93` tests passed including the 60-minute 3-BT ASRC soak, `0` failed; `14` live hardware fixture tests marked `#[ignore]`), `--smoke-test` (`SMOKE_EXIT=0`), and Win32 `SendMessageTimeoutW` live responsiveness probes passing across `ProfilePicker`, `Channels`, `Test & Sync`, `Pause/Resume`, and `Quick Volume Overlay`.
+- **Codebase Size:** `46,648` lines across `14` Rust source files (`1.94 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `2.26 MB` documentation screenshots (`docs/`).
+- **Cargo Build Cache (`target/`):** **~3.39 GiB** across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
+- **Verification Status:** `cargo check --all-targets --target x86_64-pc-windows-gnu` (`0` warnings), `cargo test --target x86_64-pc-windows-gnu` (`108` tests passed including the 60-minute 3-BT ASRC soak and mobile sync/outlier suite, `0` failed; `14` live hardware fixture tests marked `#[ignore]`), `--smoke-test` (`SMOKE_EXIT=0`), `MOBILE_PLAYER_HTML` Node DSP soak (`CSRing` + `smoothNow()`), and live Win32 responsiveness / `/api/clients` WS verification.
 
 ---
 
@@ -285,6 +307,7 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 │   └── screenshots/            # UI screenshots displayed in README
 │       ├── instructions.png
 │       ├── profile-picker.png
+│       ├── mobile-connect.png
 │       ├── mixer.png
 │       ├── channels.png
 │       ├── quick-overlay.png
@@ -292,7 +315,8 @@ Copy-Item .\target\x86_64-pc-windows-gnu\release\CenterStageAudio.exe .\CenterSt
 │       └── test-sync.png
 ├── src/
 │   ├── main.rs                 # Entry point, single-instance mutex, --smoke-test, Win32 tray
-│   ├── app_ui.rs               # Studio UI, Channels tab, onboarding, Live meters, EQ & BT fine-tune
+│   ├── app_ui.rs                 # Studio UI, Channels tab, onboarding, Live meters, EQ & sync trim
+│   ├── mobile_bridge.rs          # HTTP/WebSocket PCM bridge, QR generator, USB ADB & browser player (Testing Stage)
 │   ├── hotkey_overlay.rs       # Global Win32 Quick Volume Overlay HUD and custom shortcut manager
 │   ├── profile_picker.rs       # Launch speaker layout picker and per-channel bus placement
 │   ├── device_setup.rs         # Hardware/A2DP discovery wizard and conflict resolution

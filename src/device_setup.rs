@@ -143,6 +143,7 @@ struct BgDeviceRefresh {
     full_devices: Vec<AudioDeviceInfo>,
     bt_scan: Option<BtScanOutcome>,
     feedback: Option<(String, bool)>,
+    usb_phone: Option<crate::mobile_bridge::UsbPhoneStatus>,
 }
 
 pub enum SetupAction {
@@ -152,6 +153,7 @@ pub enum SetupAction {
     SaveAndContinue,
     SaveAndGoToTestSync,
     CancelReconfigure,
+    OpenMobileConnect,
     #[allow(dead_code)]
     OpenAdvancedSettings,
 }
@@ -251,6 +253,7 @@ pub struct DeviceSetupState {
     pub selected_picks: Vec<ConfiguredSpeakerPick>,
     pub device_gains_db: BTreeMap<String, f64>,
     pub cached_audio_devices: Vec<AudioDeviceInfo>,
+    pub usb_phone_hint: Option<crate::mobile_bridge::UsbPhoneStatus>,
     pub testing_device_id: String,
     pub testing_until: Option<Instant>,
     seeded_initial: bool,
@@ -300,6 +303,7 @@ impl DeviceSetupState {
             selected_picks: Vec::new(),
             device_gains_db: settings.device_gains_db.clone(),
             cached_audio_devices: initial_devices.to_vec(),
+            usb_phone_hint: None,
             testing_device_id: String::new(),
             testing_until: None,
             seeded_initial: false,
@@ -506,11 +510,13 @@ impl DeviceSetupState {
                     )
                 }
             });
+            let usb_phone = Some(crate::mobile_bridge::detect_usb_phone_status(48250, ""));
             let _ = tx.send(BgDeviceRefresh {
                 active_devices,
                 full_devices,
                 bt_scan,
                 feedback,
+                usb_phone,
             });
         });
     }
@@ -678,6 +684,36 @@ impl DeviceSetupState {
         None
     }
 
+    pub fn toggle_mobile_device(&mut self, dev: &AudioDeviceInfo) -> Option<SetupAction> {
+        self.seeded_initial = true;
+        if let Some(idx) = self
+            .selected_picks
+            .iter()
+            .position(|p| p.device_id.eq_ignore_ascii_case(&dev.id))
+        {
+            let removed = self.selected_picks.remove(idx);
+            if !self.testing_device_id.is_empty()
+                && self.testing_device_id.eq_ignore_ascii_case(&removed.device_id)
+            {
+                self.testing_device_id.clear();
+                self.testing_until = None;
+                return Some(SetupAction::StopTone);
+            }
+        } else {
+            let used = self.used_active_roles();
+            let role = suggest_default_role(true, &dev.name, &used);
+            self.selected_picks.push(ConfiguredSpeakerPick {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                is_bluetooth: false,
+                bt_mac: dev.bt_mac.clone(),
+                role,
+                output_bus: Default::default(),
+            });
+        }
+        None
+    }
+
     pub fn lookup_device_gain_db(&self, dev_id: &str) -> Option<f64> {
         if dev_id.is_empty() {
             return None;
@@ -783,7 +819,7 @@ impl DeviceSetupState {
                 .selected_picks
                 .iter()
                 .any(|p| !p.is_bluetooth && p.device_id.eq_ignore_ascii_case(&self.testing_device_id));
-        self.selected_picks.retain(|p| p.is_bluetooth);
+        self.selected_picks.retain(|p| p.is_bluetooth || p.is_mobile_dev());
         if stop_test {
             self.testing_device_id.clear();
             self.testing_until = None;
@@ -815,6 +851,14 @@ impl DeviceSetupState {
             .iter()
             .filter_map(|p| {
                 let mut copy = p.clone();
+                if copy.is_mobile_dev() {
+                    let m = self
+                        .cached_audio_devices
+                        .iter()
+                        .find(|d| d.id.eq_ignore_ascii_case(&copy.device_id))?;
+                    copy.device_name = m.name.clone();
+                    return Some(copy);
+                }
                 if copy.is_bluetooth {
                     let bt = self.bt_devices.iter().find(|b| {
                         let mac_conflict = !copy.bt_mac.is_empty()
@@ -1145,8 +1189,23 @@ impl DeviceSetupState {
                 if self.wired_status == ScanStatus::Detected {
                     self.wired_glow_until = Some(now + Duration::from_millis(650));
                 }
+                if let Some(usb) = res.usb_phone {
+                    self.usb_phone_hint = Some(usb);
+                }
                 if !res.active_devices.is_empty() {
-                    self.cached_audio_devices = res.active_devices;
+                    let preserved_mobile: Vec<AudioDeviceInfo> = self
+                        .cached_audio_devices
+                        .iter()
+                        .filter(|d| d.is_mobile)
+                        .cloned()
+                        .collect();
+                    let mut next = res.active_devices;
+                    for m in preserved_mobile {
+                        if !next.iter().any(|d| d.id.eq_ignore_ascii_case(&m.id)) {
+                            next.push(m);
+                        }
+                    }
+                    self.cached_audio_devices = next;
                 }
             }
         }
@@ -1198,6 +1257,11 @@ impl DeviceSetupState {
         for ep in outcome.all_render {
             if !combined.iter().any(|d| d.id.eq_ignore_ascii_case(&ep.id)) {
                 combined.push(ep);
+            }
+        }
+        for m in self.cached_audio_devices.iter().filter(|d| d.is_mobile) {
+            if !combined.iter().any(|d| d.id.eq_ignore_ascii_case(&m.id)) {
+                combined.push(m.clone());
             }
         }
         self.cached_audio_devices = combined.clone();
@@ -2163,6 +2227,22 @@ impl DeviceSetupState {
                 ) {
                     self.recheck_bt_endpoints(settings);
                 }
+                let mob_cnt = self.cached_audio_devices.iter().filter(|d| d.is_mobile).count();
+                let mob_lbl = if mob_cnt > 0 {
+                    format!("Mobile ({mob_cnt})")
+                } else {
+                    "+ Mobile Phone".to_string()
+                };
+                if micro_button(
+                    ui,
+                    "bt_mobile_btn",
+                    &mob_lbl,
+                    mob_cnt > 0,
+                    if mob_cnt > 0 { STATUS_SUCCESS } else { ACCENT_CYAN },
+                    "Connect a mobile phone / tablet speaker over Wi-Fi or USB via QR code",
+                ) {
+                    out_action = Some(SetupAction::OpenMobileConnect);
+                }
                 if bt_sel_cnt > 0
                     && micro_button(
                         ui,
@@ -2204,7 +2284,18 @@ impl DeviceSetupState {
                 ui.add_space(6.0);
             }
 
-            if self.bt_devices.is_empty() {
+            let mob_devs: Vec<AudioDeviceInfo> = self
+                .cached_audio_devices
+                .iter()
+                .filter(|d| d.is_mobile)
+                .cloned()
+                .collect();
+            let usb_present = self
+                .usb_phone_hint
+                .as_ref()
+                .map_or(false, |u| u.is_any_usb_connected());
+
+            if self.bt_devices.is_empty() && mob_devs.is_empty() && !usb_present {
                 let box_msg = match self.bt_status {
                     ScanStatus::Scanning => {
                         "Checking connected Bluetooth speakers..."
@@ -2213,7 +2304,7 @@ impl DeviceSetupState {
                         "Bluetooth seems to be turned off or unavailable. Turn on Bluetooth in Windows Settings and retry."
                     }
                     _ => {
-                        "No Bluetooth speakers connected right now. Connect your Bluetooth speaker in Windows and click \"Scan Bluetooth Device\"."
+                        "No Bluetooth speakers connected right now. Connect your Bluetooth speaker in Windows (or click + Mobile Phone to pair your phone)."
                     }
                 };
                 empty_state_box(ui, box_msg);
@@ -2230,6 +2321,7 @@ impl DeviceSetupState {
                         })
                         .show(ui, |ui| {
                             let mut toggle_target: Option<BluetoothDeviceEntry> = None;
+                            let mut toggle_mob_target: Option<AudioDeviceInfo> = None;
                             let mut enable_target: Option<BluetoothDeviceEntry> = None;
                             let mut do_recheck = false;
                             let mut do_open_sound = false;
@@ -2382,6 +2474,112 @@ impl DeviceSetupState {
                                 ui.add_space(7.0);
                             }
 
+                            for mob in &mob_devs {
+                                let pick_idx = self
+                                    .selected_picks
+                                    .iter()
+                                    .position(|p| p.device_id.eq_ignore_ascii_case(&mob.id));
+                                let selected = pick_idx.is_some();
+                                let cur_role = pick_idx
+                                    .map(|i| self.selected_picks[i].role)
+                                    .unwrap_or(SpeakerRole::RearLeft);
+                                let is_testing = selected
+                                    && !self.testing_device_id.is_empty()
+                                    && mob.id.eq_ignore_ascii_case(&self.testing_device_id);
+                                let mut dev_gain = self.default_gain_for_role(settings, &mob.id, cur_role);
+                                let mut gain_changed = false;
+                                let mut test_clicked = false;
+                                let row_clicked = studio_multi_device_row(
+                                    ui,
+                                    &format!("mrow_{}", mob.id),
+                                    &mob.name,
+                                    &mob.interface_name,
+                                    "Wi-Fi Audio",
+                                    BadgeTone::Cyan,
+                                    selected,
+                                    true,
+                                    is_testing,
+                                    None,
+                                    None,
+                                    false,
+                                    None,
+                                    Some((&mut dev_gain, &mut gain_changed)),
+                                    &mut test_clicked,
+                                    ACCENT_CYAN,
+                                    time_s,
+                                    reduced,
+                                );
+                                if row_clicked {
+                                    toggle_mob_target = Some(mob.clone());
+                                }
+                                if pick_idx.is_some() {
+                                    if gain_changed {
+                                        self.set_device_gain_db(&mob.id, dev_gain);
+                                    }
+                                    if test_clicked {
+                                        if is_testing {
+                                            self.testing_device_id.clear();
+                                            self.testing_until = None;
+                                            out_action = Some(SetupAction::StopTone);
+                                        } else {
+                                            self.testing_device_id = mob.id.clone();
+                                            self.testing_until = Some(
+                                                Instant::now() + Duration::from_millis(2200),
+                                            );
+                                            out_action = Some(SetupAction::PlayDeviceTone(
+                                                mob.id.clone(),
+                                                cur_role,
+                                            ));
+                                        }
+                                    }
+                                }
+                                ui.add_space(7.0);
+                            }
+
+                            if mob_devs.is_empty() && usb_present {
+                                if let Some(ref usb) = self.usb_phone_hint {
+                                    Frame::none()
+                                        .fill(BG_CARD_LOW)
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.65)))
+                                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                                        .rounding(Rounding::same(9.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width((ui.available_width() - 125.0).max(110.0));
+                                                    ui.label(
+                                                        RichText::new("USB Phone Cable Detected")
+                                                            .size(12.2)
+                                                            .strong()
+                                                            .color(ACCENT_AMBER),
+                                                    );
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(&usb.summary)
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if micro_button(
+                                                        ui,
+                                                        "usb_mob_setup_btn",
+                                                        "Connect USB",
+                                                        true,
+                                                        ACCENT_CYAN,
+                                                        "Open USB/Wi-Fi Mobile Speaker bridge & auto-configure ADB/USB Tethering",
+                                                    ) {
+                                                        out_action = Some(SetupAction::OpenMobileConnect);
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(7.0);
+                                }
+                            }
+
                             if let Some(name) = toggle_diag_name {
                                 if let Some(pos) = self
                                     .expanded_bt_diag
@@ -2404,6 +2602,11 @@ impl DeviceSetupState {
                             }
                             if let Some(bt) = toggle_target {
                                 if let Some(act) = self.toggle_bt_device(&bt) {
+                                    out_action = Some(act);
+                                }
+                            }
+                            if let Some(mob) = toggle_mob_target {
+                                if let Some(act) = self.toggle_mobile_device(&mob) {
                                     out_action = Some(act);
                                 }
                             }
@@ -3744,6 +3947,8 @@ pub fn filter_wired_outputs_with_macs(
         }
         let inst_up = d.instance_id.to_ascii_uppercase();
         if d.is_bluetooth
+            || d.is_mobile
+            || crate::models::is_mobile_device_id(&d.id)
             || inst_up.contains("BTHENUM")
             || inst_up.contains("BTHHFENUM")
             || inst_up.contains("BTHLE")

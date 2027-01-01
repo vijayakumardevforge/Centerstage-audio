@@ -17,9 +17,9 @@ use crate::device_setup::{DeviceSetupState, SetupAction};
 use crate::media_decoder::{ffmpeg_path, refresh_ffmpeg_paths};
 use crate::models::{
     apply_routing_preset_to_settings, apply_scanned_device_channels, device_channel_override_key,
-    recommended_routing_preset_for_setup, ActiveSpeakerStatus, AppSettings, AudioDeviceInfo,
-    ChannelMix, EngineTelemetry, EqSettings, LayoutProfile, OutputBus, RoutingMatrix,
-    RoutingPresetChoice, SpeakerRole, Test30sStatus,
+    is_mobile_device_id, recommended_routing_preset_for_setup, ActiveSpeakerStatus, AppSettings,
+    AudioDeviceInfo, ChannelMix, EngineTelemetry, EqSettings, LayoutProfile, OutputBus,
+    RoutingMatrix, RoutingPresetChoice, SpeakerRole, Test30sStatus,
 };
 use crate::profile_picker::{ProfilePickerAction, ProfilePickerState};
 use crate::settings_store::SettingsStore;
@@ -123,6 +123,14 @@ enum CalibratedOverrideAction {
         bt_id: String,
         next_ms: f64,
     },
+    SetMobileTrim {
+        mob_id: String,
+        trim_ms: f64,
+    },
+    NudgeMobileTrim {
+        mob_id: String,
+        delta_ms: f64,
+    },
     SetWooferCrossoverHz(f64),
     SetStrictSubOnly(bool),
     SetRoutingPreset(RoutingPresetChoice),
@@ -217,6 +225,20 @@ pub struct CenterStageApp {
     adv_draft_laptop_role: SpeakerRole,
     adv_draft_multi_bt: bool,
     seen_active_dev_ids: Vec<String>,
+    show_mobile_modal: bool,
+    last_mobile_snapshot_rev: u64,
+    mobile_lan_urls: Vec<crate::mobile_bridge::LanEndpointUrl>,
+    mobile_lan_selected_idx: usize,
+    mobile_modal_feedback: Option<(String, bool)>,
+    mobile_pin_draft: String,
+    mobile_usb_status: crate::mobile_bridge::UsbPhoneStatus,
+    mobile_usb_scan_rx: Option<
+        std::sync::mpsc::Receiver<(
+            crate::mobile_bridge::UsbPhoneStatus,
+            Vec<crate::mobile_bridge::LanEndpointUrl>,
+            Option<(String, bool)>,
+        )>,
+    >,
 }
 
 impl CenterStageApp {
@@ -278,8 +300,14 @@ impl CenterStageApp {
         let last_store_revision = store.revision();
         let last_overlay_dev_rev = crate::hotkey_overlay::external_device_revision();
         let overlay_hotkey_draft = settings.volume_overlay_hotkey.clone();
+        let last_mobile_snapshot_rev = router.mobile_bridge().snapshot_revision();
+        let mobile_pin_draft = if !settings.mobile_bridge_pin.is_empty() {
+            settings.mobile_bridge_pin.clone()
+        } else {
+            router.mobile_bridge().pin()
+        };
 
-        Self {
+        let mut app = Self {
             store,
             router,
             open_media_fn,
@@ -338,7 +366,17 @@ impl CenterStageApp {
             adv_draft_laptop_role,
             adv_draft_multi_bt,
             seen_active_dev_ids: Vec::new(),
-        }
+            show_mobile_modal: false,
+            last_mobile_snapshot_rev,
+            mobile_lan_urls: Vec::new(),
+            mobile_lan_selected_idx: 0,
+            mobile_modal_feedback: None,
+            mobile_pin_draft,
+            mobile_usb_status: crate::mobile_bridge::UsbPhoneStatus::default(),
+            mobile_usb_scan_rx: None,
+        };
+        app.refresh_mobile_urls();
+        app
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -471,11 +509,15 @@ impl CenterStageApp {
         if self.router.take_ui_device_changed() {
             self.device_setup.on_os_device_change(&self.settings);
             self.router.refresh_devices_async();
+            self.refresh_mobile_urls();
         }
         let snap_rev = self.router.device_snapshot_revision();
-        if snap_rev != self.last_dev_snapshot_rev {
+        let mob_rev = self.router.mobile_bridge().snapshot_revision();
+        if snap_rev != self.last_dev_snapshot_rev || mob_rev != self.last_mobile_snapshot_rev {
             self.last_dev_snapshot_rev = snap_rev;
+            self.last_mobile_snapshot_rev = mob_rev;
             self.devices = self.router.cached_devices();
+            self.device_setup.cached_audio_devices = self.devices.clone();
             if self.profile_picker.visible {
                 self.profile_picker.sync_with_devices(&self.devices);
             }
@@ -483,7 +525,39 @@ impl CenterStageApp {
         if !self.device_setup.cached_audio_devices.is_empty()
             && self.device_setup.cached_audio_devices.len() != self.devices.len()
         {
-            self.devices = self.device_setup.cached_audio_devices.clone();
+            let mut next = self.device_setup.cached_audio_devices.clone();
+            for m in self.router.mobile_bridge().connected_devices_info() {
+                if !next.iter().any(|d| d.id.eq_ignore_ascii_case(&m.id)) {
+                    next.push(m);
+                }
+            }
+            self.device_setup.cached_audio_devices = next.clone();
+            self.devices = next;
+            if self.profile_picker.visible {
+                self.profile_picker.sync_with_devices(&self.devices);
+            }
+        }
+
+        if let Some(ref usb) = self.device_setup.usb_phone_hint {
+            if self.profile_picker.usb_phone_hint.as_ref().map(|u| &u.summary) != Some(&usb.summary) {
+                self.profile_picker.usb_phone_hint = Some(usb.clone());
+                if !self.show_mobile_modal {
+                    self.mobile_usb_status = usb.clone();
+                }
+            }
+        }
+        if let Some(ref rx) = self.mobile_usb_scan_rx {
+            if let Ok((st, urls, fb)) = rx.try_recv() {
+                self.mobile_usb_scan_rx = None;
+                self.mobile_usb_status = st.clone();
+                self.device_setup.usb_phone_hint = Some(st.clone());
+                self.profile_picker.usb_phone_hint = Some(st);
+                self.mobile_lan_urls = urls;
+                self.mobile_lan_selected_idx = 0;
+                if let Some(f) = fb {
+                    self.mobile_modal_feedback = Some(f);
+                }
+            }
         }
 
         let store_rev = self.store.revision();
@@ -2269,6 +2343,22 @@ impl CenterStageApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mob_cnt = self.devices.iter().filter(|d| d.is_mobile).count();
+                        let mob_lbl = if mob_cnt > 0 {
+                            format!("Mobile ({mob_cnt})")
+                        } else {
+                            "Mobile Phone".to_string()
+                        };
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Speakers),
+                            &mob_lbl,
+                            mob_cnt > 0,
+                            if mob_cnt > 0 { STATUS_SUCCESS } else { ACCENT_CYAN },
+                            "Connect a phone / tablet over Wi-Fi or USB as a wireless CenterStage speaker",
+                        ) {
+                            self.open_mobile_connect_modal();
+                        }
                         if action_button(
                             ui,
                             Some(VectorIcon::Refresh),
@@ -4446,26 +4536,74 @@ impl CenterStageApp {
         out
     }
 
+    fn active_wireless_tune_endpoints(&self) -> Vec<(String, String, bool, bool)> {
+        let mut out: Vec<(String, String, bool, bool)> = self
+            .active_bluetooth_endpoints()
+            .into_iter()
+            .map(|(id, name, is_def)| (id, name, is_def, false))
+            .collect();
+        let push_mob = |list: &mut Vec<(String, String, bool, bool)>, id: &str, name: &str| {
+            if id.is_empty()
+                || !is_mobile_device_id(id)
+                || list.iter().any(|(x, _, _, _)| x.eq_ignore_ascii_case(id))
+            {
+                return;
+            }
+            list.push((
+                id.to_string(),
+                short_device_label(name, "Mobile"),
+                false,
+                true,
+            ));
+        };
+        for c in self.router.mobile_bridge().connected_clients() {
+            push_mob(&mut out, &c.device_id, &c.name);
+        }
+        for sp in &self.telemetry.active_speakers {
+            if is_mobile_device_id(&sp.device_id) {
+                push_mob(&mut out, &sp.device_id, &sp.device_name);
+            }
+        }
+        for d in &self.devices {
+            if d.flow == "render" && is_mobile_device_id(&d.id) && d.is_active() {
+                push_mob(&mut out, &d.id, &d.name);
+            }
+        }
+        out
+    }
+
     fn render_bt_fine_tune_bar(&mut self, ui: &mut Ui) {
-        let bt_devs = self.active_bluetooth_endpoints();
-        if bt_devs.is_empty() {
+        let tune_devs = self.active_wireless_tune_endpoints();
+        if tune_devs.is_empty() {
             return;
         }
-        if !bt_devs.iter().any(|(id, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id)) {
-            // When multiple BT devices exist (e.g., X1 Slowest Default + Earbuds), focus the secondary earbuds first
-            self.selected_bt_tune_id = bt_devs
+        if !tune_devs
+            .iter()
+            .any(|(id, _, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id))
+        {
+            // Prefer secondary BT (earbuds) or an active Mobile phone first
+            self.selected_bt_tune_id = tune_devs
                 .iter()
-                .find(|(_, _, is_def)| !*is_def)
-                .or_else(|| bt_devs.first())
-                .map(|(id, _, _)| id.clone())
+                .find(|(_, _, is_def, is_mob)| !*is_def && !*is_mob)
+                .or_else(|| tune_devs.iter().find(|(_, _, _, is_mob)| *is_mob))
+                .or_else(|| tune_devs.first())
+                .map(|(id, _, _, _)| id.clone())
                 .unwrap_or_default();
         }
-        let Some((sel_id, sel_name, sel_is_def)) = bt_devs
+        let Some((sel_id, sel_name, sel_is_def, sel_is_mob)) = tune_devs
             .iter()
-            .find(|(id, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id))
+            .find(|(id, _, _, _)| id.eq_ignore_ascii_case(&self.selected_bt_tune_id))
             .cloned()
         else {
             return;
+        };
+
+        let has_bt = tune_devs.iter().any(|(_, _, _, m)| !*m);
+        let has_mob = tune_devs.iter().any(|(_, _, _, m)| *m);
+        let bar_title = match (has_bt, has_mob) {
+            (true, true) => "BT & Mobile Sync Fine-Tune (Live Zero-Restart)",
+            (false, true) => "Mobile Sync Fine-Tune (Wi-Fi & USB · All Devices)",
+            _ => "BT Delay Fine-Tune (Earbuds & Multi-BT)",
         };
 
         ui.add_space(8.0);
@@ -4478,30 +4616,45 @@ impl CenterStageApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("BT Delay Fine-Tune (Earbuds & Multi-BT)")
+                        RichText::new(bar_title)
                             .size(11.8)
                             .strong()
-                            .color(ACCENT_AMBER),
+                            .color(if sel_is_mob { STATUS_SUCCESS } else { ACCENT_AMBER }),
                     );
-                    if bt_devs.len() >= 2 {
-                        for (id, nm, is_def) in &bt_devs {
+                    if tune_devs.len() >= 2 {
+                        for (id, nm, is_def, is_mob) in &tune_devs {
                             let active = id.eq_ignore_ascii_case(&sel_id);
-                            let lbl = if *is_def {
+                            let lbl = if *is_mob {
+                                format!("{nm} · Mobile")
+                            } else if *is_def {
                                 format!("{nm} · Slowest Default")
                             } else {
                                 nm.clone()
+                            };
+                            let tint = if *is_mob {
+                                STATUS_SUCCESS
+                            } else if *is_def {
+                                ACCENT_AMBER
+                            } else {
+                                ACCENT_CYAN
                             };
                             if action_button(
                                 ui,
                                 None,
                                 &lbl,
                                 active,
-                                if *is_def { ACCENT_AMBER } else { ACCENT_CYAN },
-                                "Select Bluetooth device offset to fine-tune live",
+                                tint,
+                                "Select wireless or mobile speaker to fine-tune sync live",
                             ) {
                                 self.selected_bt_tune_id = id.clone();
                             }
                         }
+                    } else if sel_is_mob {
+                        ui.label(
+                            RichText::new(format!("({sel_name} · Mobile Live Trim)"))
+                                .size(10.8)
+                                .color(TEXT_DIM),
+                        );
                     } else if sel_is_def {
                         ui.label(
                             RichText::new(format!("({sel_name} · Slowest Default)"))
@@ -4511,93 +4664,211 @@ impl CenterStageApp {
                     }
                 });
 
-                let existing_opt = self
-                    .settings
-                    .calibrated_device_offsets_ms
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&sel_id))
-                    .map(|(_, &v)| v);
-                let mut cur_ms = existing_opt.unwrap_or(220.0) as f32;
-                let uncal = existing_opt.is_none();
+                if sel_is_mob {
+                    let trim_key = format!("mobile_trim::{sel_id}");
+                    let mut cur_trim = self
+                        .settings
+                        .calibrated_device_offsets_ms
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&trim_key))
+                        .map(|(_, &v)| v)
+                        .unwrap_or(0.0) as f32;
+                    let live_client = self
+                        .router
+                        .mobile_bridge()
+                        .connected_clients()
+                        .into_iter()
+                        .find(|c| c.device_id.eq_ignore_ascii_case(&sel_id));
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new((ui.available_width() - 130.0).max(160.0), 0.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            let (chg, _) = studio_slider(
-                                ui,
-                                &format!("bt_tune_{sel_id}"),
-                                &format!("{sel_name} Air Offset"),
-                                &mut cur_ms,
-                                0.0..=420.0,
-                                220.0,
-                                ACCENT_AMBER,
-                                "Play Sync Clap, wear earbuds/sit at listening spot, and slide until all speakers clap together. Slowest BT becomes Windows Default automatically.",
-                                |v| {
-                                    if uncal && (v - 220.0).abs() < 0.1 {
-                                        "Uncalibrated".to_string()
-                                    } else {
-                                        format!("{:.1} ms", v)
-                                    }
-                                },
-                            );
-                            if chg {
-                                let act = CalibratedOverrideAction::SetBtOffsetExact {
-                                    bt_id: sel_id.clone(),
-                                    next_ms: (cur_ms as f64 * 10.0).round() / 10.0,
-                                };
-                                // Uncalibrated BT earbuds adjust immediately live without confirmation;
-                                // locked calibrated offsets unlock cleanly once on edit.
-                                if uncal || !self.settings.test_calibration_locked {
-                                    apply_calibrated_override_action(&mut self.settings, act, false);
-                                    self.commit_settings(false);
-                                } else if self.try_or_confirm_calibrated(
-                                    &format!("{sel_name} Sync Offset"),
-                                    format!("Adjust calibrated offset for {sel_name} to {:.1} ms?", cur_ms),
-                                    act,
-                                ) {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((ui.available_width() - 215.0).max(160.0), 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                let (chg, _) = studio_slider(
+                                    ui,
+                                    &format!("mob_trim_{sel_id}"),
+                                    &format!("{sel_name} Ear Sync Trim"),
+                                    &mut cur_trim,
+                                    -250.0..=250.0,
+                                    0.0,
+                                    STATUS_SUCCESS,
+                                    "Zero-restart live trim! Slide Earlier (+ms) if phone lags behind your main speakers, or Later (-ms) if phone plays too early.",
+                                    |v| format!("{:+.1} ms", v),
+                                );
+                                if chg {
+                                    apply_calibrated_override_action(
+                                        &mut self.settings,
+                                        CalibratedOverrideAction::SetMobileTrim {
+                                            mob_id: sel_id.clone(),
+                                            trim_ms: (cur_trim as f64 * 10.0).round() / 10.0,
+                                        },
+                                        false,
+                                    );
                                     self.commit_settings(false);
                                 }
-                            }
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let apply_nudge = |app: &mut Self, delta: f64| {
-                            let act = CalibratedOverrideAction::NudgeBtOffset {
-                                bt_id: sel_id.clone(),
-                                delta_ms: delta,
-                            };
-                            if uncal || !app.settings.test_calibration_locked {
-                                apply_calibrated_override_action(&mut app.settings, act, false);
-                                app.commit_settings(true);
-                            } else if app.try_or_confirm_calibrated(
-                                &format!("{sel_name} Sync Offset"),
-                                format!("Adjust {sel_name} sync offset by {delta:+.0} ms?"),
-                                act,
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                None,
+                                "Earlier +5",
+                                false,
+                                STATUS_SUCCESS,
+                                "Play phone 5 ms earlier (+5 ms) to catch up if it lags behind",
                             ) {
-                                app.commit_settings(true);
+                                apply_calibrated_override_action(
+                                    &mut self.settings,
+                                    CalibratedOverrideAction::NudgeMobileTrim {
+                                        mob_id: sel_id.clone(),
+                                        delta_ms: 5.0,
+                                    },
+                                    false,
+                                );
+                                self.commit_settings(true);
                             }
-                        };
-                        if action_button(ui, None, "+5", false, ACCENT_CYAN, "Increase BT offset +5 ms") {
-                            apply_nudge(self, 5.0);
-                        }
-                        if action_button(ui, None, "-5", false, ACCENT_AMBER, "Decrease BT offset -5 ms") {
-                            apply_nudge(self, -5.0);
-                        }
+                            if cur_trim.abs() >= 0.4
+                                && action_button(
+                                    ui,
+                                    None,
+                                    "0",
+                                    false,
+                                    TEXT_MUTED,
+                                    "Reset manual ear sync trim for this phone to 0 ms",
+                                )
+                            {
+                                apply_calibrated_override_action(
+                                    &mut self.settings,
+                                    CalibratedOverrideAction::SetMobileTrim {
+                                        mob_id: sel_id.clone(),
+                                        trim_ms: 0.0,
+                                    },
+                                    false,
+                                );
+                                self.commit_settings(true);
+                            }
+                            if action_button(
+                                ui,
+                                None,
+                                "Later -5",
+                                false,
+                                ACCENT_AMBER,
+                                "Delay phone 5 ms later (-5 ms) on PC if it hits ahead of other speakers",
+                            ) {
+                                apply_calibrated_override_action(
+                                    &mut self.settings,
+                                    CalibratedOverrideAction::NudgeMobileTrim {
+                                        mob_id: sel_id.clone(),
+                                        delta_ms: -5.0,
+                                    },
+                                    false,
+                                );
+                                self.commit_settings(true);
+                            }
+                        });
                     });
-                });
 
-                ui.add_space(2.0);
-                ui.add(
-                    Label::new(
-                        RichText::new("Play Sync Clap and slide until speakers clap as one (for earbuds, either wear both/1+X1 and tune live, or hold 1 earbud near the laptop mic during Adaptive Test).")
-                            .size(10.6)
-                            .color(TEXT_DIM),
-                    )
-                    .wrap(),
-                );
+                    ui.add_space(2.0);
+                    let mob_note = if let Some(c) = live_client {
+                        format!(
+                            "Live path ~{:.0} ms (HAL {:.0} + buf {:.0} + RTT {:.0}) · PC wait +{:.0} ms · Changes apply instantaneously with zero restart.",
+                            c.est_path_ms, c.output_lat_ms, c.phone_buf_ms, c.rtt_ms, c.applied_delay_ms
+                        )
+                    } else {
+                        "Play Sync Clap and slide Earlier (+ms) or Later (-ms) until phone matches your other speakers cleanly (saved per device).".to_string()
+                    };
+                    ui.add(Label::new(RichText::new(mob_note).size(10.6).color(TEXT_DIM)).wrap());
+                } else {
+                    let existing_opt = self
+                        .settings
+                        .calibrated_device_offsets_ms
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&sel_id))
+                        .map(|(_, &v)| v);
+                    let mut cur_ms = existing_opt.unwrap_or(220.0) as f32;
+                    let uncal = existing_opt.is_none();
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((ui.available_width() - 130.0).max(160.0), 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                let (chg, _) = studio_slider(
+                                    ui,
+                                    &format!("bt_tune_{sel_id}"),
+                                    &format!("{sel_name} Air Offset"),
+                                    &mut cur_ms,
+                                    0.0..=420.0,
+                                    220.0,
+                                    ACCENT_AMBER,
+                                    "Play Sync Clap, wear earbuds/sit at listening spot, and slide until all speakers clap together. Slowest BT becomes Windows Default automatically.",
+                                    |v| {
+                                        if uncal && (v - 220.0).abs() < 0.1 {
+                                            "Uncalibrated".to_string()
+                                        } else {
+                                            format!("{:.1} ms", v)
+                                        }
+                                    },
+                                );
+                                if chg {
+                                    let act = CalibratedOverrideAction::SetBtOffsetExact {
+                                        bt_id: sel_id.clone(),
+                                        next_ms: (cur_ms as f64 * 10.0).round() / 10.0,
+                                    };
+                                    // Uncalibrated BT earbuds adjust immediately live without confirmation;
+                                    // locked calibrated offsets unlock cleanly once on edit.
+                                    if uncal || !self.settings.test_calibration_locked {
+                                        apply_calibrated_override_action(&mut self.settings, act, false);
+                                        self.commit_settings(false);
+                                    } else if self.try_or_confirm_calibrated(
+                                        &format!("{sel_name} Sync Offset"),
+                                        format!("Adjust calibrated offset for {sel_name} to {:.1} ms?", cur_ms),
+                                        act,
+                                    ) {
+                                        self.commit_settings(false);
+                                    }
+                                }
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let apply_nudge = |app: &mut Self, delta: f64| {
+                                let act = CalibratedOverrideAction::NudgeBtOffset {
+                                    bt_id: sel_id.clone(),
+                                    delta_ms: delta,
+                                };
+                                if uncal || !app.settings.test_calibration_locked {
+                                    apply_calibrated_override_action(&mut app.settings, act, false);
+                                    app.commit_settings(true);
+                                } else if app.try_or_confirm_calibrated(
+                                    &format!("{sel_name} Sync Offset"),
+                                    format!("Adjust {sel_name} sync offset by {delta:+.0} ms?"),
+                                    act,
+                                ) {
+                                    app.commit_settings(true);
+                                }
+                            };
+                            if action_button(ui, None, "+5", false, ACCENT_CYAN, "Increase BT offset +5 ms") {
+                                apply_nudge(self, 5.0);
+                            }
+                            if action_button(ui, None, "-5", false, ACCENT_AMBER, "Decrease BT offset -5 ms") {
+                                apply_nudge(self, -5.0);
+                            }
+                        });
+                    });
+
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Play Sync Clap and slide until speakers clap as one (for earbuds, either wear both/1+X1 and tune live, or hold 1 earbud near the laptop mic during Adaptive Test).")
+                                .size(10.6)
+                                .color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
             });
     }
 
@@ -6441,8 +6712,12 @@ impl eframe::App for CenterStageApp {
                     self.main_transition_start = Some(Instant::now());
                     self.switch_tab(NavTab::AdvancedSettings, ctx);
                 }
+                SetupAction::OpenMobileConnect => {
+                    self.open_mobile_connect_modal();
+                }
                 SetupAction::None => {}
             }
+            self.render_mobile_connect_modal(ctx);
             return;
         }
 
@@ -6458,6 +6733,7 @@ impl eframe::App for CenterStageApp {
                     self.devices = self.router.cached_devices();
                     self.profile_picker.sync_with_devices(&self.devices);
                     self.router.refresh_devices_async();
+                    self.refresh_mobile_urls();
                     self.show_toast("Refreshing connected speakers…", false);
                 }
                 ProfilePickerAction::SetDeviceChannels {
@@ -6501,6 +6777,9 @@ impl eframe::App for CenterStageApp {
                     self.devices = self.router.cached_devices();
                     self.router.refresh_devices_async();
                     self.device_setup.open_reconfigure(&self.settings, &self.devices);
+                }
+                ProfilePickerAction::OpenMobileConnect => {
+                    self.open_mobile_connect_modal();
                 }
                 ProfilePickerAction::TestDeviceTone(dev_id, role, bus) => {
                     self.router.set_solo_device_test_bus(true, &dev_id, role, bus, 0.55);
@@ -6659,6 +6938,7 @@ impl eframe::App for CenterStageApp {
                 }
                 ProfilePickerAction::None => {}
             }
+            self.render_mobile_connect_modal(ctx);
             return;
         }
 
@@ -6773,6 +7053,7 @@ impl eframe::App for CenterStageApp {
         if !focused_testing && self.pending_action.is_some() {
             self.render_pending_action_modal(ctx);
         }
+        self.render_mobile_connect_modal(ctx);
 
         if let Some((ref msg, is_err, _)) = self.toast_msg {
             egui::Area::new(Id::new("toast_overlay_v2"))
@@ -6941,6 +7222,477 @@ impl CenterStageApp {
                 ui.add(Label::new(RichText::new(hint).size(10.8).color(TEXT_MUTED)).wrap());
             });
         changed
+    }
+
+    fn refresh_mobile_urls(&mut self) {
+        let bridge = Arc::clone(self.router.mobile_bridge());
+        let port = bridge.bound_port();
+        let pin = bridge.pin();
+        if self.mobile_pin_draft.trim().is_empty() {
+            self.mobile_pin_draft = pin.clone();
+        }
+        self.mobile_lan_urls =
+            crate::mobile_bridge::discover_lan_urls_with_adb(port, &pin, bridge.adb_reverse_active());
+        if self.mobile_lan_selected_idx >= self.mobile_lan_urls.len() {
+            self.mobile_lan_selected_idx = 0;
+        }
+        if self.mobile_usb_scan_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.mobile_usb_scan_rx = Some(rx);
+            std::thread::spawn(move || {
+                let mut st = crate::mobile_bridge::detect_usb_phone_status(port, &pin);
+                let mut fb = None;
+                if !st.adb_device_models.is_empty() && !bridge.adb_reverse_active() {
+                    if st.has_authorized_adb() {
+                        let (ok, msg) = bridge.try_enable_adb_usb_reverse();
+                        fb = Some((msg, !ok && st.usb_tether_ips.is_empty()));
+                        st = crate::mobile_bridge::detect_usb_phone_status(port, &pin);
+                    } else if st.usb_tether_ips.is_empty() {
+                        fb = Some((
+                            "USB phone connected — tap 'Allow USB debugging' on your phone screen (or turn ON USB Tethering).".to_string(),
+                            true,
+                        ));
+                    }
+                }
+                let urls = crate::mobile_bridge::discover_lan_urls_with_adb(
+                    port,
+                    &pin,
+                    bridge.adb_reverse_active(),
+                );
+                let _ = tx.send((st, urls, fb));
+            });
+        }
+    }
+
+    fn open_mobile_connect_modal(&mut self) {
+        self.mobile_modal_feedback = None;
+        if !self.settings.mobile_bridge_enabled {
+            self.settings.mobile_bridge_enabled = true;
+            if self.settings.mobile_bridge_pin.trim().is_empty() {
+                self.settings.mobile_bridge_pin = self.router.mobile_bridge().pin();
+            }
+            self.commit_settings(true);
+        }
+        self.refresh_mobile_urls();
+        self.show_mobile_modal = true;
+    }
+
+    fn render_mobile_connect_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_mobile_modal {
+            return;
+        }
+        let mut keep_open = true;
+        let bridge = Arc::clone(self.router.mobile_bridge());
+        let is_live = bridge.is_running();
+        let port = bridge.bound_port();
+        let pin = bridge.pin();
+        let bridge_err = bridge.last_error();
+        let adb_on = bridge.adb_reverse_active();
+        let clients = bridge.connected_clients();
+        if self.mobile_lan_urls.is_empty() {
+            self.mobile_lan_urls = crate::mobile_bridge::discover_lan_urls(port, &pin);
+        }
+
+        egui::Window::new("Connect Mobile Speaker (Wi-Fi / USB)")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(670.0, 515.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.2_f32, ACCENT_CYAN.linear_multiply(0.85)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let mut mob_en = self.settings.mobile_bridge_enabled;
+                    if toggle_switch(
+                        ui,
+                        "mob_bridge_sw",
+                        &mut mob_en,
+                        STATUS_SUCCESS,
+                        "Start or stop the local Wi-Fi/USB audio host for mobile phones (leaves all PC/BT settings untouched)",
+                    ) {
+                        self.settings.mobile_bridge_enabled = mob_en;
+                        if mob_en && self.settings.mobile_bridge_pin.trim().is_empty() {
+                            self.settings.mobile_bridge_pin = pin.clone();
+                        }
+                        self.commit_settings(true);
+                        self.refresh_mobile_urls();
+                    }
+                    ui.label(
+                        RichText::new("Mobile Speaker Host")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (st_txt, st_col) = if is_live {
+                            (format!("Listening :{port} · {} Connected", clients.len()), STATUS_SUCCESS)
+                        } else if !bridge_err.is_empty() {
+                            ("Port Error".to_string(), STATUS_RED)
+                        } else {
+                            ("Off (Zero Socket Overhead)".to_string(), TEXT_MUTED)
+                        };
+                        Frame::none()
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(0.9_f32, st_col.linear_multiply(0.65)))
+                            .inner_margin(Margin::symmetric(9.0, 3.0))
+                            .rounding(Rounding::same(99.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(st_txt).size(10.8).color(st_col));
+                            });
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Your current Laptop, Bluetooth, and VB-Cable setup is untouched. Paired phones simply appear as assignable wireless speakers.")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                if !bridge_err.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&bridge_err).size(11.0).color(STATUS_RED));
+                }
+                ui.add_space(10.0);
+
+                ui.columns(2, |cols| {
+                    // Left: Scannable QR code + LAN URL + Pairing PIN
+                    Frame::none()
+                        .fill(BG_CARD_LOW)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::same(12.0))
+                        .rounding(Rounding::same(11.0))
+                        .show(&mut cols[0], |ui| {
+                            ui.set_min_height(295.0);
+                            let selected_url = self
+                                .mobile_lan_urls
+                                .get(self.mobile_lan_selected_idx)
+                                .map(|u| u.url.clone())
+                                .unwrap_or_else(|| {
+                                    if adb_on {
+                                        format!("http://127.0.0.1:{port}/?pin={pin}")
+                                    } else {
+                                        format!("http://<PC-LAN-IP>:{port}/?pin={pin}")
+                                    }
+                                });
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("1. Scan QR in Phone Camera").size(12.2).strong().color(ACCENT_CYAN));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if action_button(ui, Some(VectorIcon::Refresh), "Refresh IP", false, TEXT_MUTED, "Rescan PC Wi-Fi / Hotspot / USB IP addresses") {
+                                        self.refresh_mobile_urls();
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            // Render crisp scannable ISO/IEC 18004 QR code centered cleanly on white card
+                            ui.horizontal(|ui| {
+                                ui.add_space(((ui.available_width() - 164.0) * 0.5).max(0.0));
+                                if let Some((n, mods)) = crate::mobile_bridge::generate_qr_matrix(&selected_url) {
+                                    let total_px = 164.0_f32;
+                                    let quiet = 3usize;
+                                    let cell = total_px / ((n + quiet * 2) as f32);
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(total_px), Sense::hover());
+                                    let p = ui.painter();
+                                    p.rect_filled(rect, Rounding::same(8.0), Color32::WHITE);
+                                    for r in 0..n {
+                                        for c in 0..n {
+                                            if mods[r * n + c] {
+                                                let x0 = rect.left() + ((c + quiet) as f32) * cell;
+                                                let y0 = rect.top() + ((r + quiet) as f32) * cell;
+                                                p.rect_filled(
+                                                    Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(cell + 0.15)),
+                                                    Rounding::ZERO,
+                                                    Color32::BLACK,
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Frame::none()
+                                        .fill(BG_WELL)
+                                        .inner_margin(Margin::same(16.0))
+                                        .rounding(Rounding::same(8.0))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Connect Wi-Fi / Hotspot to generate QR").size(11.0).color(TEXT_MUTED));
+                                        });
+                                }
+                            });
+                            ui.add_space(8.0);
+
+                            if self.mobile_lan_urls.len() > 1 {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, ep) in self.mobile_lan_urls.iter().enumerate() {
+                                        let active = idx == self.mobile_lan_selected_idx;
+                                        let short_lbl = ep.adapter.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                                        if action_button(ui, None, &short_lbl, active, ACCENT_CYAN, &ep.url) {
+                                            self.mobile_lan_selected_idx = idx;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+
+                            ui.horizontal(|ui| {
+                                Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                                    .inner_margin(Margin::symmetric(8.0, 5.0))
+                                    .rounding(Rounding::same(7.0))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((ui.available_width() - 68.0).max(120.0));
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&selected_url)
+                                                    .size(10.6)
+                                                    .family(FontFamily::Monospace)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                if action_button(ui, None, "Copy URL", false, ACCENT_AMBER, "Copy mobile speaker URL to clipboard") {
+                                    ctx.copy_text(selected_url.clone());
+                                    self.mobile_modal_feedback = Some(("Copied mobile URL to clipboard".to_string(), false));
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("PIN:").size(11.2).color(TEXT_MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.mobile_pin_draft)
+                                        .desired_width(64.0)
+                                        .font(FontId::monospace(12.0)),
+                                );
+                                if action_button(ui, None, "Apply PIN", false, ACCENT_CYAN, "Update pairing PIN required by phones") {
+                                    let clean: String = self.mobile_pin_draft.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+                                    self.mobile_pin_draft = clean.clone();
+                                    self.settings.mobile_bridge_pin = clean.clone();
+                                    bridge.set_pin_if_nonempty(&clean);
+                                    self.commit_settings(true);
+                                    self.refresh_mobile_urls();
+                                    self.mobile_modal_feedback = Some(("Updated pairing PIN".to_string(), false));
+                                }
+                            });
+                        });
+
+                    // Right: Connected Phones + Firewall/USB Helpers
+                    Frame::none()
+                        .fill(BG_CARD_LOW)
+                        .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                        .inner_margin(Margin::same(12.0))
+                        .rounding(Rounding::same(11.0))
+                        .show(&mut cols[1], |ui| {
+                            ui.set_min_height(295.0);
+                            ui.label(RichText::new("2. Connected Mobile Speakers").size(12.2).strong().color(ACCENT_CYAN));
+                            ui.add_space(6.0);
+
+                            if clients.is_empty() {
+                                Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_LINE))
+                                    .inner_margin(Margin::same(10.0))
+                                    .rounding(Rounding::same(8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("No phone connected yet.\n\n• Put phone & PC on the same Wi-Fi / Mobile Hotspot / USB Tethering\n• Open the URL above in Chrome / Safari\n• Tap \"Connect & Activate Phone Speaker\"")
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            } else {
+                                ScrollArea::vertical()
+                                    .id_salt("mob_clients_scroll")
+                                    .max_height(215.0)
+                                    .show(ui, |ui| {
+                                        for c in &clients {
+                                            let trim_key = format!("mobile_trim::{}", c.device_id);
+                                            let cur_trim = self
+                                                .settings
+                                                .calibrated_device_offsets_ms
+                                                .iter()
+                                                .find(|(k, _)| k.eq_ignore_ascii_case(&trim_key))
+                                                .map(|(_, &v)| v)
+                                                .unwrap_or(0.0);
+                                            Frame::none()
+                                                .fill(BG_SUBCARD)
+                                                .stroke(Stroke::new(1.0_f32, STATUS_SUCCESS.linear_multiply(0.5)))
+                                                .inner_margin(Margin::symmetric(10.0, 7.0))
+                                                .rounding(Rounding::same(8.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new(&c.name).size(12.0).strong().color(TEXT_PRIMARY));
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            let m_lbl = if c.muted { "Unmute" } else { "Mute" };
+                                                            if action_button(ui, None, m_lbl, c.muted, STATUS_RED, "Mute or unmute this phone speaker") {
+                                                                self.router.set_render_endpoint_mute_async(c.device_id.clone(), !c.muted);
+                                                            }
+                                                        });
+                                                    });
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(format!(
+                                                                "{} · {} · {} · {}% | Path ~{:.0}ms (HAL {:.0}/blk {:.0} + Q {:.0}) · Delay +{:.0}ms · RTT {:.0}ms",
+                                                                c.user_agent_short,
+                                                                c.remote_ip,
+                                                                c.role_label,
+                                                                c.volume_pct,
+                                                                c.est_path_ms,
+                                                                c.output_lat_ms,
+                                                                c.base_lat_ms,
+                                                                c.phone_buf_ms,
+                                                                c.applied_delay_ms,
+                                                                c.rtt_ms,
+                                                            ))
+                                                            .size(10.0)
+                                                            .color(TEXT_MUTED),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("Ear Trim: {cur_trim:+.0} ms"))
+                                                                .size(10.2)
+                                                                .color(if cur_trim.abs() > 0.4 { STATUS_SUCCESS } else { TEXT_DIM }),
+                                                        );
+                                                        if action_button(
+                                                            ui,
+                                                            None,
+                                                            "Later -10",
+                                                            false,
+                                                            ACCENT_AMBER,
+                                                            "Add +10 ms PC wait so this phone plays 10 ms later",
+                                                        ) {
+                                                            apply_calibrated_override_action(
+                                                                &mut self.settings,
+                                                                CalibratedOverrideAction::NudgeMobileTrim {
+                                                                    mob_id: c.device_id.clone(),
+                                                                    delta_ms: -10.0,
+                                                                },
+                                                                false,
+                                                            );
+                                                            self.commit_settings(true);
+                                                        }
+                                                        if cur_trim.abs() > 0.4
+                                                            && action_button(
+                                                                ui,
+                                                                None,
+                                                                "0",
+                                                                false,
+                                                                TEXT_MUTED,
+                                                                "Reset manual ear trim for this phone to 0 ms",
+                                                            )
+                                                        {
+                                                            apply_calibrated_override_action(
+                                                                &mut self.settings,
+                                                                CalibratedOverrideAction::SetMobileTrim {
+                                                                    mob_id: c.device_id.clone(),
+                                                                    trim_ms: 0.0,
+                                                                },
+                                                                false,
+                                                            );
+                                                            self.commit_settings(true);
+                                                        }
+                                                        if action_button(
+                                                            ui,
+                                                            None,
+                                                            "Earlier +10",
+                                                            false,
+                                                            STATUS_SUCCESS,
+                                                            "Play this phone 10 ms earlier to catch up if it lags behind",
+                                                        ) {
+                                                            apply_calibrated_override_action(
+                                                                &mut self.settings,
+                                                                CalibratedOverrideAction::NudgeMobileTrim {
+                                                                    mob_id: c.device_id.clone(),
+                                                                    delta_ms: 10.0,
+                                                                },
+                                                                false,
+                                                            );
+                                                            self.commit_settings(true);
+                                                        }
+                                                    });
+                                                    if c.live_level > 0.002 {
+                                                        ui.add_space(3.0);
+                                                        let (mr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
+                                                        ui.painter().rect_filled(mr, Rounding::same(1.5), BG_WELL);
+                                                        ui.painter().rect_filled(
+                                                            Rect::from_min_size(mr.min, Vec2::new(mr.width() * (c.live_level.sqrt() as f32).clamp(0.0, 1.0), 3.0)),
+                                                            Rounding::same(1.5),
+                                                            STATUS_SUCCESS,
+                                                        );
+                                                    }
+                                                });
+                                            ui.add_space(5.0);
+                                        }
+                                    });
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Connection Tools & USB Phone").size(11.4).strong().color(TEXT_PRIMARY));
+                            if !self.mobile_usb_status.summary.is_empty() {
+                                ui.add_space(3.0);
+                                let usb_col = if !self.mobile_usb_status.adb_device_models.is_empty()
+                                    || !self.mobile_usb_status.usb_tether_ips.is_empty()
+                                {
+                                    STATUS_SUCCESS
+                                } else if !self.mobile_usb_status.usb_mtp_names.is_empty() {
+                                    ACCENT_AMBER
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                ui.add(
+                                    Label::new(RichText::new(&self.mobile_usb_status.summary).size(10.5).color(usb_col))
+                                        .wrap(),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(ui, None, "Allow Firewall Port", false, ACCENT_AMBER, "Allow Windows Firewall TCP port for Wi-Fi phones") {
+                                    let (ok, msg) = bridge.allow_windows_firewall_port();
+                                    self.mobile_modal_feedback = Some((msg, !ok));
+                                }
+                                if action_button(ui, None, "USB ADB Reverse", adb_on, ACCENT_CYAN, "Auto-detect Android adb.exe and map http://127.0.0.1 over USB cable") {
+                                    let (ok, msg) = bridge.try_enable_adb_usb_reverse();
+                                    self.mobile_modal_feedback = Some((msg, !ok));
+                                    self.refresh_mobile_urls();
+                                }
+                                if action_button(ui, None, "Open on USB Phone", false, STATUS_SUCCESS, "Enable USB bridge and open player directly in your Android USB phone browser") {
+                                    let (ok, msg) = bridge.launch_url_on_usb_phone();
+                                    self.mobile_modal_feedback = Some((msg, !ok));
+                                    self.refresh_mobile_urls();
+                                }
+                            });
+                            if let Some((ref msg, is_err)) = self.mobile_modal_feedback {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(msg)
+                                            .size(10.6)
+                                            .color(if is_err { STATUS_RED } else { STATUS_SUCCESS }),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
+            });
+
+        if !keep_open {
+            self.show_mobile_modal = false;
+        }
     }
 }
 
@@ -7259,6 +8011,22 @@ impl CenterStageApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mob_cnt = self.devices.iter().filter(|d| d.is_mobile).count();
+                        let mob_lbl = if mob_cnt > 0 {
+                            format!("Mobile ({mob_cnt})")
+                        } else {
+                            "Mobile Phone".to_string()
+                        };
+                        if action_button(
+                            ui,
+                            Some(VectorIcon::Speakers),
+                            &mob_lbl,
+                            mob_cnt > 0,
+                            if mob_cnt > 0 { STATUS_SUCCESS } else { ACCENT_CYAN },
+                            "Connect a phone / tablet over Wi-Fi or USB as a wireless CenterStage speaker",
+                        ) {
+                            self.open_mobile_connect_modal();
+                        }
                         if action_button(
                             ui,
                             Some(VectorIcon::Refresh),
@@ -7320,7 +8088,9 @@ impl CenterStageApp {
                         });
                 } else {
                     for dev in &clean_devs {
-                        let kind_txt = if dev.is_bluetooth {
+                        let kind_txt = if dev.is_mobile {
+                            "Mobile Wi-Fi"
+                        } else if dev.is_bluetooth {
                             "Bluetooth"
                         } else if dev.is_laptop_hint {
                             "Built-in Laptop"
@@ -7364,7 +8134,13 @@ impl CenterStageApp {
                             .iter()
                             .map(|s| s.level)
                             .fold(0.0_f64, f64::max);
-                        let acc = if dev.is_bluetooth { ACCENT_AMBER } else { ACCENT_CYAN };
+                        let acc = if dev.is_mobile {
+                            STATUS_SUCCESS
+                        } else if dev.is_bluetooth {
+                            ACCENT_AMBER
+                        } else {
+                            ACCENT_CYAN
+                        };
                         let primary_role = active_matches
                             .first()
                             .map(|s| s.role)
@@ -7420,7 +8196,13 @@ impl CenterStageApp {
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let btn_lbl = if win_muted { "Muted (Win)" } else { "Mute Win" };
+                                        let btn_lbl = if dev.is_mobile {
+                                            if win_muted { "Muted (Phone)" } else { "Mute Phone" }
+                                        } else if win_muted {
+                                            "Muted (Win)"
+                                        } else {
+                                            "Mute Win"
+                                        };
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -7466,15 +8248,24 @@ impl CenterStageApp {
 
                                 ui.add_space(6.0);
                                 let mut win_f = win_pct as f32;
+                                let vol_lbl = if dev.is_mobile {
+                                    "Mobile Phone Volume"
+                                } else {
+                                    "Windows Device Volume"
+                                };
                                 let (wc, _) = studio_slider(
                                     ui,
                                     &format!("ch_dev_win_{}", dev.id),
-                                    "Windows Device Volume",
+                                    vol_lbl,
                                     &mut win_f,
                                     0.0..=100.0,
                                     100.0,
                                     if win_muted { TEXT_DIM } else { acc },
-                                    "Direct Windows hardware speaker volume (0% to 100%)",
+                                    if dev.is_mobile {
+                                        "Wireless phone speaker playback volume (0% to 100%)"
+                                    } else {
+                                        "Direct Windows hardware speaker volume (0% to 100%)"
+                                    },
                                     |v| format!("{:.0}%", v.round()),
                                 );
                                 if wc {
@@ -8733,6 +9524,24 @@ fn apply_calibrated_override_action(
         CalibratedOverrideAction::SetBtOffsetExact { bt_id, next_ms } => {
             s.calibrated_device_offsets_ms
                 .insert(bt_id, next_ms.clamp(0.0, 420.0));
+            s.auto_sync_enabled = true;
+        }
+        CalibratedOverrideAction::SetMobileTrim { mob_id, trim_ms } => {
+            let key = format!("mobile_trim::{mob_id}");
+            let next = (trim_ms.clamp(-250.0, 250.0) * 10.0).round() / 10.0;
+            s.calibrated_device_offsets_ms.insert(key, next);
+            s.auto_sync_enabled = true;
+        }
+        CalibratedOverrideAction::NudgeMobileTrim { mob_id, delta_ms } => {
+            let key = format!("mobile_trim::{mob_id}");
+            let cur = s
+                .calibrated_device_offsets_ms
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                .map(|(_, &v)| v)
+                .unwrap_or(0.0);
+            let next = ((cur + delta_ms).clamp(-250.0, 250.0) * 10.0).round() / 10.0;
+            s.calibrated_device_offsets_ms.insert(key, next);
             s.auto_sync_enabled = true;
         }
         CalibratedOverrideAction::SetWooferCrossoverHz(xo) => {
@@ -11144,5 +11953,58 @@ mod tests {
         );
         assert!(!s.test_calibration_locked);
         assert_eq!(s.calibrated_device_offsets_ms.get("bt-earbud-1").copied(), Some(420.0));
+    }
+
+    #[test]
+    fn test_mobile_trim_action_clamps_and_preserves_calibration_lock() {
+        let mut s = AppSettings::default();
+        s.test_calibration_locked = true;
+        s.auto_sync_enabled = false;
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::NudgeMobileTrim {
+                mob_id: "mobile:p_anyphone".to_string(),
+                delta_ms: 10.0,
+            },
+            false,
+        );
+        assert!(s.auto_sync_enabled);
+        assert!(s.test_calibration_locked);
+        assert_eq!(
+            s.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_anyphone")
+                .copied(),
+            Some(10.0)
+        );
+
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::SetMobileTrim {
+                mob_id: "mobile:p_anyphone".to_string(),
+                trim_ms: -400.0,
+            },
+            false,
+        );
+        assert_eq!(
+            s.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_anyphone")
+                .copied(),
+            Some(-250.0)
+        );
+
+        apply_calibrated_override_action(
+            &mut s,
+            CalibratedOverrideAction::NudgeMobileTrim {
+                mob_id: "mobile:p_anyphone".to_string(),
+                delta_ms: 900.0,
+            },
+            false,
+        );
+        assert_eq!(
+            s.calibrated_device_offsets_ms
+                .get("mobile_trim::mobile:p_anyphone")
+                .copied(),
+            Some(250.0)
+        );
     }
 }
