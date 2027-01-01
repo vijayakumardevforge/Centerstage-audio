@@ -250,7 +250,7 @@ CenterStage Audio compiles into a single self-contained native Windows executabl
 
 ### Developer Workspace & Build Status
 
-- **Codebase Size:** `46,648` lines across `14` Rust source files (`1.94 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `2.26 MB` documentation screenshots (`docs/`).
+- **Codebase Size:** `46,649` lines across `14` Rust source files (`1.94 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.85 MB` documentation screenshots (`docs/`).
 - **Cargo Build Cache (`target/`):** **~3.39 GiB** across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
 - **Verification Status:** `cargo check --all-targets --target x86_64-pc-windows-gnu` (`0` warnings), `cargo test --target x86_64-pc-windows-gnu` (`108` tests passed including the 60-minute 3-BT ASRC soak and mobile sync/outlier suite, `0` failed; `14` live hardware fixture tests marked `#[ignore]`), `--smoke-test` (`SMOKE_EXIT=0`), `MOBILE_PLAYER_HTML` Node DSP soak (`CSRing` + `smoothNow()`), and live Win32 responsiveness / `/api/clients` WS verification.
 
