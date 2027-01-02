@@ -856,7 +856,7 @@ impl MobileBridge {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
 
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
@@ -908,6 +908,7 @@ impl MobileBridge {
                 return;
             }
             let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+            let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(1500)));
             self.handle_ws_session(stream, reader, addr, query);
             return;
         }
@@ -1207,7 +1208,31 @@ impl MobileBridge {
                     }
                     _ => {}
                 },
-                Ok(None) => continue, // timeout slice
+                Ok(None) => {
+                    // Keep idle/screen-off phone WebSockets alive even when PC audio is paused
+                    if let Some(ref k) = reg_key {
+                        let now = Instant::now();
+                        let ping_opt = {
+                            let mut g = self.state.lock().unwrap();
+                            if let Some(c) = g.clients.get_mut(k) {
+                                if now.duration_since(c.last_ping_sent) >= Duration::from_millis(1200) {
+                                    c.last_ping_sent = now;
+                                    let ms = now_epoch_ms();
+                                    c.pending_ping_srv_ms = ms;
+                                    Some((c.tx.clone(), ms))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((ptx, ms)) = ping_opt {
+                            let _ = ptx.try_send(MobileOutbound::Text(format!("{{\"type\":\"ping\",\"t\":{ms}}}")));
+                        }
+                    }
+                    continue;
+                }
                 Err(_) => break,
             }
         }
@@ -2229,12 +2254,16 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
   let ctrlTimer = null;
   let wakeLock = null;
   let keepAliveUrl = null;
+  let userMediaPause = false;
+  let bgPlaybackConfirmed = false;
+  let lastReconMs = 0;
+  let reconAttempts = 0;
   let lastDomRms = -1;
   let lastUiPaintMs = 0;
 
-  // Build valid 2-second 48 kHz mono 18 Hz infrasonic -54 dB RIFF WAV anchor so Android Chrome:
-  // (1) stays on native 48 kHz mixer (no 8kHz resampler / deep-buffer switch) and
-  // (2) passes Chrome's audible media threshold to hold Lockscreen MediaSession keepalive when screen turns OFF.
+  // Build valid 2-second 48 kHz mono 23 Hz sub-audible WAV anchor (46 exact integer cycles -> 0 loop click):
+  // -39 dBFS peak / -42 dBFS RMS clears Chromium & OEM SilenceFilter (-50 dBFS) on LG, Samsung, Xiaomi, iOS,
+  // holding Android Foreground MediaPlaybackService active when screen turns OFF while staying inaudible.
   function ensureSilentWavUrl() {
     if (keepAliveUrl) return keepAliveUrl;
     const sr = 48000;
@@ -2249,20 +2278,44 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
     dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true);
     dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
     ws4(36, 'data'); dv.setUint32(40, dataLen, true);
-    const w = (2 * Math.PI * 18.0) / sr;
+    const w = (2 * Math.PI * 23.0) / sr;
     for (let i = 0; i < samples; i++) {
-      dv.setInt16(44 + i * 2, Math.round(Math.sin(w * i) * 64), true);
+      dv.setInt16(44 + i * 2, Math.round(Math.sin(w * i) * 560), true);
     }
     keepAliveUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
     return keepAliveUrl;
   }
 
+  function refreshWakeStatusText() {
+    if (!wantConnected) return;
+    if (bgPlaybackConfirmed && wakeLock) {
+      wakeText.textContent = 'Screen-off Lockscreen Media + WakeLock active';
+    } else if (bgPlaybackConfirmed) {
+      wakeText.textContent = 'Screen-off Lockscreen Media active';
+    } else if (wakeLock) {
+      wakeText.textContent = 'WakeLock active · Lockscreen service starting...';
+    } else {
+      wakeText.textContent = 'Background media audio active';
+    }
+  }
+
   function startBackgroundMediaSession() {
+    userMediaPause = false;
     try {
       if (bgEl) {
         if (!bgEl.src) bgEl.src = ensureSilentWavUrl();
-        bgEl.volume = 0.08;
-        bgEl.play().catch(() => {});
+        bgEl.volume = 0.65;
+        const p = bgEl.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            bgPlaybackConfirmed = true;
+            refreshWakeStatusText();
+          }).catch(() => {
+            bgPlaybackConfirmed = false;
+          });
+        } else {
+          bgPlaybackConfirmed = true;
+        }
       }
       if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -2272,11 +2325,13 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
         });
         navigator.mediaSession.playbackState = 'playing';
         navigator.mediaSession.setActionHandler('play', () => {
+          userMediaPause = false;
           if (actx && actx.state === 'suspended') actx.resume().catch(() => {});
           if (bgEl && bgEl.paused) bgEl.play().catch(() => {});
           isMuted = false; applyGain(); sendCtrlImmediate();
         });
         navigator.mediaSession.setActionHandler('pause', () => {
+          userMediaPause = true;
           isMuted = true; applyGain(); sendCtrlImmediate();
         });
       }
@@ -2284,6 +2339,8 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
   }
 
   function stopBackgroundMediaSession() {
+    userMediaPause = true;
+    bgPlaybackConfirmed = false;
     try {
       if (bgEl && !bgEl.paused) bgEl.pause();
       if ('mediaSession' in navigator) {
@@ -2353,7 +2410,7 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
   }
 
   bufEl.addEventListener('change', () => {
-    targetLead = parseFloat(bufEl.value) || 0.055;
+    targetLead = parseFloat(bufEl.value) || 0.075;
     if (workletNode) {
       workletNode.port.postMessage({ t: 'cfg', targetLead });
     } else {
@@ -2384,23 +2441,50 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
     sendCtrlImmediate();
   });
 
+  function backgroundKeepAliveTick() {
+    if (!wantConnected) return;
+    if (actx && actx.state === 'suspended') { actx.resume().catch(() => {}); }
+    if (bgEl && bgEl.paused && !userMediaPause) { bgEl.play().catch(() => {}); }
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = userMediaPause ? 'paused' : 'playing';
+    }
+    const nowMs = Date.now();
+    if ((!ws || ws.readyState > 1) && (nowMs - lastReconMs) >= 1200) {
+      openWsConnection();
+    }
+  }
+
   async function reqWakeLock() {
     try {
       if (navigator.wakeLock) {
         wakeLock = await navigator.wakeLock.request('screen');
-        wakeText.textContent = 'Screen-off audio + WakeLock active';
+        wakeLock.addEventListener('release', () => { wakeLock = null; refreshWakeStatusText(); });
+        refreshWakeStatusText();
       }
     } catch (_) {
-      wakeText.textContent = 'Background media audio active';
+      refreshWakeStatusText();
     }
+  }
+
+  if (bgEl) {
+    // HTMLAudio timeupdate fires on Chromium's foreground MediaPlayback thread even while screen-off JS timers freeze
+    bgEl.addEventListener('timeupdate', backgroundKeepAliveTick);
+    bgEl.addEventListener('pause', () => {
+      if (wantConnected && !userMediaPause) {
+        setTimeout(() => {
+          if (wantConnected && !userMediaPause && bgEl.paused) bgEl.play().catch(() => {});
+        }, 80);
+      }
+    });
   }
   document.addEventListener('visibilitychange', () => {
     if (wantConnected) {
-      if (actx && actx.state === 'suspended') { actx.resume().catch(() => {}); }
-      if (bgEl && bgEl.paused) { bgEl.play().catch(() => {}); }
+      backgroundKeepAliveTick();
       if (document.visibilityState === 'visible' && !wakeLock) { reqWakeLock(); }
     }
   });
+  document.addEventListener('resume', backgroundKeepAliveTick);
+  window.addEventListener('pageshow', backgroundKeepAliveTick);
 
   function setStatus(txt, cls) {
     statusPill.textContent = txt;
@@ -2543,6 +2627,7 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
   function openWsConnection() {
     if (!wantConnected) return;
     clearRecon();
+    lastReconMs = Date.now();
     const pin = pinEl.value.trim();
     localStorage.setItem('cs_mob_pin', pin);
     localStorage.setItem('cs_mob_name', nameEl.value.trim());
@@ -2556,6 +2641,7 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
     curWs.onopen = () => {
       errBox.style.display = 'none';
       connected = true;
+      reconAttempts = 0;
       resetTimeline();
       btn.textContent = 'Disconnect Mobile Speaker';
       setStatus('Live Connected', 'live');
@@ -2620,7 +2706,9 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
         setStatus('Reconnecting...', 'wait');
         resetTimeline();
         clearRecon();
-        reconTimer = setTimeout(openWsConnection, 1400);
+        const delayMs = reconAttempts === 0 ? 450 : 1400;
+        reconAttempts++;
+        reconTimer = setTimeout(openWsConnection, delayMs);
       } else {
         setStatus('Disconnected', '');
         btn.textContent = 'Connect & Activate Phone Speaker';
@@ -2640,6 +2728,10 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
       disconnectWs();
       return;
     }
+    wantConnected = true;
+    // CRITICAL FOR ANDROID/iOS SCREEN-OFF: Start <audio> MediaPlayback anchor + MediaSession
+    // SYNCHRONOUSLY inside the user click gesture BEFORE any await (otherwise strict browsers fail bgEl.play()).
+    startBackgroundMediaSession();
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!actx) {
@@ -2723,13 +2815,13 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
         }
       }
       if (actx.state === 'suspended') await actx.resume();
-      if (!workletNode && !kaOsc) {
+      if (!kaOsc) {
         try {
           kaGain = actx.createGain();
-          kaGain.gain.value = 0.0005;
+          kaGain.gain.value = 0.003;
           kaGain.connect(actx.destination);
           kaOsc = actx.createOscillator();
-          kaOsc.frequency.value = 19;
+          kaOsc.frequency.value = 23;
           kaOsc.connect(kaGain);
           kaOsc.start(0);
         } catch (_) {}
@@ -2739,22 +2831,16 @@ const MOBILE_PLAYER_HTML: &str = r##"<!DOCTYPE html>
       reqWakeLock();
       startBackgroundMediaSession();
       if (!watchdogTimer) {
-        watchdogTimer = setInterval(() => {
-          if (!wantConnected) return;
-          if (actx && actx.state === 'suspended') actx.resume().catch(() => {});
-          if (bgEl && bgEl.paused) bgEl.play().catch(() => {});
-          if ('mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
-          }
-        }, 1200);
+        watchdogTimer = setInterval(backgroundKeepAliveTick, 1000);
       }
     } catch (e) {
+      wantConnected = false;
+      stopBackgroundMediaSession();
       errBox.textContent = 'Browser WebAudio init failed: ' + e;
       errBox.style.display = 'block';
       return;
     }
 
-    wantConnected = true;
     openWsConnection();
   });
 })();
@@ -3039,6 +3125,14 @@ mod tests {
         let (op, frame) = read_ws_frame(&mut rdr).unwrap().expect("force_ping emits immediate ping");
         assert_eq!(op, 0x1);
         assert!(String::from_utf8_lossy(&frame).contains("\"type\":\"ping\""));
+
+        // Verify idle keepalive ping also fires automatically (~1.5s) when PC audio isn't pushing PCM
+        rdr.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (op_idle, frame_idle) = read_ws_frame(&mut rdr)
+            .unwrap()
+            .expect("idle WS connection must receive keepalive ping automatically during screen-off/paused idle");
+        assert_eq!(op_idle, 0x1);
+        assert!(String::from_utf8_lossy(&frame_idle).contains("\"type\":\"ping\""));
 
         bridge.stop();
     }

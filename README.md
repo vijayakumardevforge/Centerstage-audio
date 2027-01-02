@@ -112,7 +112,7 @@ Built end-to-end in native **Rust** with GPU-accelerated `eframe`/`egui` (`glow`
 > **Status: Testing Stage (Beta):** Multi-device mobile channel streaming (combining Android/iPhone speakers over Wi-Fi or USB ADB alongside wired and Bluetooth speakers) is functional and actively verified in unit tests, while cross-device Android Chrome / OEM audio HAL behavior across diverse phone models remains in active testing.
 
 - **Zero-App QR Pairing & Multi-Phone Roles:** Open the **Mobile** modal from the top bar, scan the QR code in Chrome (Android) or Safari (iOS), enter the 4-digit PIN, and assign any phone to **Front**, **Side**, **Rear**, **Center**, or **Mono All** right alongside Windows wired and Bluetooth endpoints.
-- **Live Volume & Lock-Screen Media Anchor:** Control each phone's volume cleanly from `Channels`, the `Quick Volume Overlay` (`Ctrl+Shift+.`), or the phone slider itself without interrupting or restarting the audio router, with a background OS MediaSession / WakeLock keepalive for screen-off Wi-Fi playback.
+- **Live Volume & Universal Screen-Off Lockscreen Anchor:** Control each phone's volume cleanly from `Channels`, the `Quick Volume Overlay` (`Ctrl+Shift+.`), or the phone slider itself without interrupting or restarting the audio router. Starts an OS MediaPlayback / Lockscreen `MediaSession` keepalive synchronously on button press with a sub-audible `-42 dBFS` 23 Hz anchor, `timeupdate` timer-freeze recovery, `6s` server write timeout, and `1.5s` idle WebSocket keepalive pings so Chrome/Safari stays connected when the screen turns off across Android OEMs and iOS.
 - **USB Debugging (`adb reverse`) & Wi-Fi Resilience:** Supports one-click `USB ADB Reverse` + `Open on USB Phone` for low-latency USB `AudioWorklet` playback (`45 ms` buffer preset), or LAN Wi-Fi (`75 ms` Balanced / `105 ms` High-Jitter presets) with priority `MobileTxQueue` packet capping (`<= 40 ms` backlog), outlier-filtered buffer/RTT smoothing (`250 ms` pings), unclamped Android `outputLatency` tracking (`5-450 ms`), per-round Phase 2 calibration (`mobile_hw::`), and zero-restart live **Ear Sync Trim** (`-250..+250 ms`, `Later` / `Earlier`).
 - **Tips During Testing:** Keep paired phone volumes at `>= 30-40%` during **Adaptive Test & Sync** calibration, refresh open mobile browser tabs after updating `CenterStageAudio.exe`, and use **Ear Sync Trim** if a phone sits slightly ahead or behind in your room.
 
@@ -242,7 +242,7 @@ CenterStage Audio compiles into a single self-contained native Windows executabl
 
 | Component | Measured Footprint | Notes |
 | --- | --- | --- |
-| **Executable (`CenterStageAudio.exe`)** | **6.79 MB** (`7,118,336 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, HTTP/WS mobile bridge *(Testing Stage)*, DSP pipeline, and native WAV decoder |
+| **Executable (`CenterStageAudio.exe`)** | **6.79 MB** (`7,120,384 bytes`) | Includes studio UI, Win32 Quick Volume HUD, brand icons, async WASAPI engine, HTTP/WS mobile bridge *(Testing Stage)*, DSP pipeline, and native WAV decoder |
 | **Settings File (`data/settings.json`)** | **~6 KB** (`6,023 bytes` typical) | Auto-created locally on first run |
 | **Total Runtime Storage (Live + WAV)** | **~6.79 MB** | Zero mandatory kernel audio driver install |
 | **Live Memory (RAM) on Launch** | **~63-110 MB** (`63.4 MiB` idle working set) | `eframe`/`glow` GPU window + audio router |
@@ -250,7 +250,7 @@ CenterStage Audio compiles into a single self-contained native Windows executabl
 
 ### Developer Workspace & Build Status
 
-- **Codebase Size:** `46,649` lines across `14` Rust source files (`1.94 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.85 MB` documentation screenshots (`docs/`).
+- **Codebase Size:** `46,743` lines across `14` Rust source files (`1.94 MB` in `src/`), plus `713.1 KB` assets (`assets/`) and `1.85 MB` documentation screenshots (`docs/`).
 - **Cargo Build Cache (`target/`):** **~3.39 GiB** across debug, unit-test, and optimized release artifacts (reclaimable anytime with `cargo clean` after copying `CenterStageAudio.exe`).
 - **Verification Status:** `cargo check --all-targets --target x86_64-pc-windows-gnu` (`0` warnings), `cargo test --target x86_64-pc-windows-gnu` (`108` tests passed including the 60-minute 3-BT ASRC soak and mobile sync/outlier suite, `0` failed; `14` live hardware fixture tests marked `#[ignore]`), `--smoke-test` (`SMOKE_EXIT=0`), `MOBILE_PLAYER_HTML` Node DSP soak (`CSRing` + `smoothNow()`), and live Win32 responsiveness / `/api/clients` WS verification.
 
